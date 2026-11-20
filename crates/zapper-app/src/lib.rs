@@ -1,0 +1,30 @@
+//! Zapper's desktop editor: Legacy Video Maker and Character Creator.
+//!
+//! The UI is egui; the stage image is rendered by `zapper-render` and uploaded
+//! as a texture each frame. The app never plays Flash content — project
+//! previews and exports share the same compositor.
+
+mod app;
+mod creator;
+mod theme;
+mod timeline;
+
+pub use app::ZapperApp;
+
+use eframe::egui;
+
+/// Launch the desktop app. Blocks until the window closes.
+pub fn run() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Zapper — Legacy Video Maker")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1100.0, 700.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Zapper",
+        options,
+        Box::new(|cc| Ok(Box::new(ZapperApp::new(cc)))),
+    )
+}

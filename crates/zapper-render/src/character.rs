@@ -341,7 +341,25 @@ impl CharacterAssets {
                 (symbol_ops(symbol, pose.frame), place)
             }
         };
-        out.push(Piece { category, ops, clip, place, alpha, colors: None });
+        // Clothes of the older themes are drawn with the hands, and show where
+        // a hand would hold something.
+        let held = self.body.get("GoProp").zip(hand(ops)).filter(|_| slot.kind == "theUpper");
+        let whole = Piece { category, ops, clip, place, alpha, colors: None };
+        let Some((prop, (at, spot))) = held else {
+            out.push(whole);
+            return;
+        };
+        let frame = pose.frame % prop.frames.len().max(1);
+        out.push(Piece { ops: &ops[..at], ..whole });
+        out.push(Piece {
+            category: "GoProp",
+            ops: prop.frames.get(frame).map_or(&[], |f| &f.ops),
+            clip: prop,
+            place: place * spot,
+            alpha,
+            colors: None,
+        });
+        out.push(Piece { category, ops: &ops[at..], clip, place, alpha, colors: None });
     }
 
     /// The box around one part of the design, or around everything.
@@ -373,6 +391,31 @@ impl CharacterAssets {
         out
     }
 
+    /// Draw one part of the design alone, as large as it fits.
+    pub fn part_picture(
+        &self,
+        category: &str,
+        palette: &Palette,
+        pose: &Pose,
+        side: u32,
+    ) -> Option<Pixmap> {
+        let kind = match category {
+            "upper_body" => "theUpper",
+            "lower_body" => "theLower",
+            other => other,
+        };
+        let mut pieces = self.pieces(pose);
+        pieces.retain(|p| p.category == kind);
+        let (x0, y0, x1, y1) = self.bounds(pose, Some(kind))?;
+        let (w, h) = ((x1 - x0).max(0.5), (y1 - y0).max(0.5));
+        let s = side as f32 * 0.68 / w.max(h);
+        let middle = side as f32 * 0.5;
+        let place = translate(middle, middle) * scale(s, s) * translate(-(x0 + x1) * 0.5, -(y0 + y1) * 0.5);
+        let mut canvas = Pixmap::new(side, side)?;
+        draw_pieces(&mut canvas, &pieces, palette, place, 1.0);
+        Some(canvas)
+    }
+
     /// Where the head sits, without the design's own move and size.
     pub fn neck(&self, pose: &Pose) -> Option<Mat> {
         let rig = self.rig.as_deref()?;
@@ -385,6 +428,27 @@ impl CharacterAssets {
             _ => None,
         })
     }
+}
+
+/// Where a hand in a drawing holds something, and after how many steps it is
+/// drawn there. Never inside a mask or a layer, which must stay in one piece.
+fn hand(ops: &[DrawOp]) -> Option<(usize, Mat)> {
+    let mut depth = 0;
+    let mut found = None;
+    for (i, op) in ops.iter().enumerate() {
+        match &op.mark {
+            Mark::MaskBegin | Mark::LayerBegin(_) | Mark::FillsBegin => depth += 1,
+            Mark::MaskEnd | Mark::LayerEnd | Mark::FillsEnd => depth -= 1,
+            Mark::Slot(slot) if slot.kind == "theProp" && found.is_none() => found = Some(op.matrix),
+            _ => {}
+        }
+        if depth == 0 {
+            if let Some(spot) = found {
+                return Some((i + 1, spot));
+            }
+        }
+    }
+    None
 }
 
 /// The same place and angle without the size. Hands hold things in the size
@@ -444,7 +508,10 @@ pub fn render_character(
     pose: &Pose,
     alpha: f32,
 ) {
-    let pieces = assets.pieces(pose);
+    draw_pieces(canvas, &assets.pieces(pose), palette, xform, alpha);
+}
+
+fn draw_pieces(canvas: &mut Pixmap, pieces: &[Piece], palette: &Palette, xform: Mat, alpha: f32) {
     let own: Vec<Option<Palette>> = pieces
         .iter()
         .map(|p| Some(palette.clone().with_colors(p.colors?)))

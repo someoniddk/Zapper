@@ -53,12 +53,14 @@ impl Pcm {
         }
     }
 
-    /// Mix `src` into this buffer at `at` seconds.
+    /// Mix `src` into this buffer at `at` seconds, leaving out its first `skip`
+    /// seconds.
     #[allow(clippy::too_many_arguments)]
     pub fn mix(
         &mut self,
         src: &Pcm,
         at: f32,
+        skip: f32,
         gain: f32,
         fade_in: f32,
         fade_out: f32,
@@ -70,17 +72,21 @@ impl Pcm {
         }
         let start = (at.max(0.0) * SAMPLE_RATE as f32) as usize;
         let src_frames = src.frames();
+        let skipped = (skip.max(0.0) * SAMPLE_RATE as f32) as usize;
+        if skipped >= src_frames {
+            return;
+        }
         // `max_seconds` is the clip's length on the timeline, so the cut-off is
         // relative to where the clip starts.
         let length = if max_seconds > 0.0 {
             (max_seconds * SAMPLE_RATE as f32) as usize
         } else {
-            src_frames
+            src_frames - skipped
         };
-        let end = start + if looped { length } else { length.min(src_frames) };
+        let end = start + if looped { length } else { length.min(src_frames - skipped) };
         self.ensure_frames(end);
 
-        let mut src_pos = 0usize;
+        let mut src_pos = skipped;
         for dst in start..end {
             if src_pos >= src_frames {
                 src_pos = 0;
@@ -379,7 +385,7 @@ impl AudioMixer {
         let speed = (150 + cue.speed).clamp(80, MAX_SPEECH_SPEED);
         let pitch = (50 + cue.pitch).clamp(0, 99);
         let pcm = self.speak(text, voice, speed, pitch)?;
-        let limit = cue.duration;
+        let limit = cue.fitted();
         if !cue.estimate && limit > 0.0 && pcm.duration() > limit + 0.05 {
             let faster = (speed as f32 * pcm.duration() / limit * 1.05).ceil() as i32;
             let faster = faster.min(MAX_SPEECH_SPEED);
@@ -402,7 +408,7 @@ impl AudioMixer {
         let higher = 2f32.powf(cue.pitch.clamp(-40, 40) as f32 / 80.0);
         let faster = ((150 + cue.speed) as f32 / 150.0).clamp(0.5, 2.0);
         let mut pcm = self.toned(&file, higher, faster)?;
-        let limit = cue.duration;
+        let limit = cue.fitted();
         if !cue.estimate && limit > 0.0 && pcm.duration() > limit + 0.05 {
             let hurry = (faster * pcm.duration() / limit).min(2.0);
             pcm = self.toned(&file, higher, hurry)?;
@@ -551,7 +557,8 @@ impl AudioMixer {
                 out.mix(
                     &pcm,
                     at,
-                    sound.volume.clamp(0.0, 4.0),
+                    sound.trim,
+                    sound.volume.clamp(0.0, 8.0),
                     sound.fade_in.max(0.0),
                     sound.fade_out.max(0.0),
                     sound.duration.max(0.0),
@@ -586,7 +593,7 @@ impl AudioMixer {
                     } else {
                         pcm.duration()
                     };
-                    out.mix(&pcm, at, cue.volume.clamp(0.0, 4.0), 0.0, 0.08, max, false);
+                    out.mix(&pcm, at, cue.trim, cue.volume.clamp(0.0, 8.0), 0.0, 0.08, max, false);
                 }
             }
         }
@@ -659,16 +666,29 @@ mod tests {
     #[test]
     fn late_sound_is_audible_and_limited_to_its_length() {
         let mut out = Pcm::silent(20.0);
-        out.mix(&tone(5.0), 10.0, 1.0, 0.0, 0.0, 2.0, false);
+        out.mix(&tone(5.0), 10.0, 0.0, 1.0, 0.0, 0.0, 2.0, false);
         assert_eq!(level(&out, 9.9), 0.0);
         assert_eq!(level(&out, 10.5), 0.5, "sound starting at 10s must play");
         assert_eq!(level(&out, 12.5), 0.0, "and stop after its 2s length");
     }
 
     #[test]
+    fn a_cropped_sound_starts_in_the_middle_of_its_file() {
+        let mut file = tone(2.0);
+        let half = file.samples.len() / 2;
+        file.samples[..half].fill(0.1);
+        let mut out = Pcm::silent(5.0);
+        out.mix(&file, 1.0, 1.0, 1.0, 0.0, 0.0, 3.0, false);
+        assert_eq!(level(&out, 1.1), 0.5, "the quiet first second is left out");
+        assert_eq!(level(&out, 2.5), 0.0, "and nothing is left after the second one");
+        out.mix(&file, 0.0, 9.0, 1.0, 0.0, 0.0, 1.0, false);
+        assert_eq!(level(&out, 0.5), 0.0, "cut away completely");
+    }
+
+    #[test]
     fn looped_sound_fills_its_length() {
         let mut out = Pcm::silent(20.0);
-        out.mix(&tone(1.0), 5.0, 1.0, 0.0, 0.0, 4.0, true);
+        out.mix(&tone(1.0), 5.0, 0.0, 1.0, 0.0, 0.0, 4.0, true);
         assert_eq!(level(&out, 8.5), 0.5);
         assert_eq!(level(&out, 9.5), 0.0);
     }

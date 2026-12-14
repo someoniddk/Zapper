@@ -299,6 +299,15 @@ impl ZapperApp {
                 self.new_character();
             }
             ui.separator();
+            let mut snap = (self.prefs.snap_objects, self.prefs.snap_camera);
+            ui.checkbox(&mut snap.0, "Snap to objects");
+            ui.checkbox(&mut snap.1, "Snap to camera")
+                .on_hover_text("The edges, middle and thirds of the picture. Hold Ctrl while dragging to move freely.");
+            if snap != (self.prefs.snap_objects, self.prefs.snap_camera) {
+                (self.prefs.snap_objects, self.prefs.snap_camera) = snap;
+                let _ = self.prefs.save();
+            }
+            ui.separator();
             if item(ui, "Settings", "") {
                 self.show_settings = true;
             }

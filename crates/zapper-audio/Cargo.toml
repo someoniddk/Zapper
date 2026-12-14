@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 anyhow.workspace = true
 zapper-core.workspace = true
 zapper-assets.workspace = true

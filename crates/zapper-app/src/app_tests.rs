@@ -115,6 +115,21 @@ impl Editor {
         shown.shapes.iter().rev().find_map(|s| look(&s.shape, text))
     }
 
+    /// Put the first character of the theme into the scene.
+    fn put_character(&mut self) -> Option<String> {
+        let catalog = self.app.catalog.clone();
+        let shape = catalog.bodyshapes.first()?;
+        let character = zapper_core::Character::from_bodyshape(&catalog, shape, "test", "Test");
+        let mut actor = zapper_core::Actor::new(&character, 50);
+        (actor.x, actor.y) = (200.0, 300.0);
+        let id = actor.id.clone();
+        self.app.project.ensure_cast(character);
+        self.app.scene_mut().actors.push(actor);
+        self.app.mark_dirty();
+        self.step(vec![]);
+        Some(id)
+    }
+
     fn stage(&self) -> Rect {
         self.app.view.screen
     }
@@ -917,4 +932,200 @@ fn backgrounds_move_while_editing() {
     e.wait_for("the background to move", |a| a.idle.1 > 0.3);
     assert_eq!(e.app.time, before.0);
     assert_eq!(serde_json::to_string(&e.app.project).unwrap(), serde_json::to_string(&before.1).unwrap());
+}
+
+#[test]
+fn a_dragged_character_snaps_to_the_middle_of_the_screen() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.prefs.snap_objects = false;
+    let (w, _) = e.app.stage_size();
+    let Some(id) = e.put_character() else { return };
+    let what = Selection::Actor(id.clone());
+    e.app.selected = what.clone();
+    e.step(vec![]);
+    let middle = |e: &mut Editor| {
+        let t = e.app.local_time();
+        let c = e.app.corners(&what, t).unwrap();
+        crate::snap::around(&c).center()
+    };
+    let now = middle(&mut e);
+    let (from, scale) = e.on_stage(now.x, now.y);
+    // Almost to the middle: a few points are missing.
+    e.drag(from, Vec2::new((w * 0.5 - now.x) * scale - 3.0, 0.0));
+    assert!((middle(&mut e).x - w * 0.5).abs() < 0.05, "{}", middle(&mut e).x);
+    // With snapping off it stays where it was dropped.
+    e.app.prefs.snap_camera = false;
+    let x = middle(&mut e).x;
+    let (from, scale) = e.on_stage(x, now.y);
+    e.drag(from, Vec2::new(3.0, 0.0) + Vec2::new(5.0, 0.0));
+    assert!((middle(&mut e).x - (w * 0.5 + 8.0 / scale)).abs() < 0.1);
+}
+
+#[test]
+fn the_end_of_a_scene_never_changes_the_speed() {
+    let Some(mut e) = Editor::new() else { return };
+    let Some(id) = e.put_character() else { return };
+    e.app.project.scenes[0].duration = 2.0;
+    let what = Selection::Actor(id.clone());
+    crate::edit::add_movement(e.app.scene_mut(), &what, 550.0);
+    let mut bang = zapper_core::SoundClip::new("missing.mp3", "Bang", 2.5);
+    bang.file = Some("missing.mp3".into());
+    let bang_id = bang.id.clone();
+    e.app.put_sound(bang);
+    assert_eq!(e.app.project.scenes[0].duration, 2.5, "room for the whole sound");
+    e.step(vec![]);
+    e.step(vec![]);
+    let seen = |e: &Editor| {
+        let a = e.app.scene().actor(&id).unwrap();
+        (a.motion.as_ref().unwrap().keys[1].t, a.cues[0].speed)
+    };
+    let before = seen(&e);
+    let scene = e.app.project.scenes[0].id.clone();
+    let zoom = e.app.timeline_zoom;
+    let grip = |e: &Editor, kind: &str, id: &str| {
+        let id = crate::timeline::bar_id(kind, id);
+        e.ctx.read_response(id).unwrap().rect.center()
+    };
+    let length = |e: &Editor| e.app.project.scenes[0].duration;
+    let at = grip(&e, "scene_end", &scene);
+    e.drag(at, Vec2::new(2.0 * zoom, 0.0));
+    assert!((length(&e) - 4.5).abs() < 0.07, "{} at {at:?}", length(&e));
+    assert_eq!(seen(&e), before);
+    // Back further than the sound lasts: nothing is cut off.
+    let at = grip(&e, "scene_end", &scene);
+    e.drag(at, Vec2::new(-4.0 * zoom, 0.0));
+    assert_eq!((length(&e), seen(&e)), (2.5, before));
+    // The sound moves on and the movie waits for its end.
+    e.step(vec![]);
+    let at = grip(&e, "sound", &bang_id);
+    e.drag(at, Vec2::new(zoom, 0.0));
+    assert!((length(&e) - 3.5).abs() < 0.07, "{}", length(&e));
+    assert_eq!(seen(&e), before);
+}
+
+#[test]
+fn both_ends_of_a_sound_can_be_cropped() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.project.scenes[0].duration = 8.0;
+    let mut sound = zapper_core::SoundClip::new("missing.mp3", "A", 4.0);
+    sound.start = 1.0;
+    let id = sound.id.clone();
+    e.app.project.scenes[0].sounds.push(sound);
+    e.step(vec![]);
+    e.step(vec![]);
+    let zoom = e.app.timeline_zoom;
+    let grip = |e: &Editor, name: &str| {
+        e.ctx.read_response(crate::timeline::bar_id(name, &id)).unwrap().rect.center()
+    };
+    let at = grip(&e, "sound_start");
+    e.drag(at, Vec2::new(zoom, 0.0));
+    let at = grip(&e, "sound_end");
+    e.drag(at, Vec2::new(-zoom, 0.0));
+    let s = &e.app.project.scenes[0].sounds[0];
+    assert_eq!((s.start, s.trim, s.duration), (2.0, 1.0, 2.0));
+}
+
+/// Every part that can be chosen has a picture of its own.
+#[test]
+fn every_part_of_every_theme_has_a_picture() {
+    for theme in ["custom", "action", "chibi", "ninja", "anime", "ninjaanime", "spacecitizen"] {
+        let Some(mut e) = in_creator(theme, false) else { return };
+        let catalog = e.app.catalog.clone();
+        let mut blank = Vec::new();
+        for shape in &catalog.bodyshapes {
+            let plain = Character::from_bodyshape(&catalog, shape, "char_test", "Test");
+            for category in crate::creator::creator_categories(&catalog) {
+                for part in crate::creator::choices(&catalog, &plain, &category) {
+                    if part.id == crate::creator::BLANK {
+                        continue;
+                    }
+                    e.app.creator.character = plain.clone();
+                    e.app.creator.set_part(&catalog, &category, &part.id);
+                    let key = e.app.creator.active_key(&category);
+                    let look = e.app.creator.character.clone();
+                    let picture = e.app.renderer.part_picture(&look, &key, 48);
+                    if picture.is_none_or(|p| p.pixels().iter().all(|p| p.alpha() == 0)) {
+                        blank.push(format!("{}/{category}/{}", shape.id, part.id));
+                    }
+                }
+            }
+        }
+        assert!(blank.is_empty(), "{theme}: {} blank: {blank:?}", blank.len());
+    }
+}
+
+/// The round buttons, the arrows beside them and the pad.
+#[test]
+fn the_creator_is_worked_like_the_original() {
+    let Some(mut e) = in_creator("custom", true) else { return };
+    let spot = |e: &Editor, tip: &str| {
+        let rect = e.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(tip.to_string())));
+        rect.unwrap_or_else(|| panic!("no {tip}")).center()
+    };
+    let at = spot(&e, "part:mouth");
+    e.click(at);
+    assert_eq!(e.app.creator.category, "mouth");
+    let at = spot(&e, "The next part");
+    e.click(at);
+    assert_eq!(e.app.creator.category, "ear");
+    let at = spot(&e, "Move, resize and turn this part");
+    e.click(at);
+    e.step(vec![]);
+    let before = e.app.creator.character.parts["ear"].clone();
+    for tip in ["Up", "Wider", "Turn right"] {
+        let at = spot(&e, tip);
+        e.click(at);
+    }
+    let after = e.app.creator.character.parts["ear"].clone();
+    assert!((after.y - before.y + 1.0).abs() < 0.01, "{before:?} {after:?}");
+    assert!((after.scale_x - before.scale_x - 0.01).abs() < 0.001);
+    assert!((after.rotation - before.rotation - 1.0).abs() < 0.01);
+    (0..3).for_each(|_| e.key(Key::Z, Modifiers::COMMAND));
+    assert_eq!(e.app.creator.character.parts["ear"], before);
+    let at = e.find_text("PREVIEW").expect("the preview button");
+    e.click(at);
+    (0..3).for_each(|_| e.step(vec![]));
+    assert!(e.app.creator.trying);
+    let run = e.find_text("Run 2").expect("an action") - Vec2::new(0.0, 40.0);
+    e.click(run);
+    assert!(e.app.creator.action.contains("run"), "{}", e.app.creator.action);
+}
+
+/// Props for the hand go there, stay there when saved, and can be swapped
+/// along with the character.
+#[test]
+fn characters_hold_props_and_can_be_swapped() {
+    let Some(mut e) = Editor::new() else { return };
+    let Some(id) = e.put_character() else { return };
+    let catalog = e.app.catalog.clone();
+    let hammer = catalog.props.iter().find(|p| crate::panel::holdable(p)).expect("something to hold");
+    let frame = |e: &mut Editor| {
+        let p = e.app.project.clone();
+        e.app.renderer.render_project(&p, 0.0, 550, 360)
+    };
+    let empty = frame(&mut e);
+    let what = Selection::Actor(id.clone());
+    let box_before = e.app.corners(&what, 0.0).unwrap();
+    let middle = crate::snap::around(&box_before).center();
+    let props = e.app.scene().props.len();
+    e.app.add_item(TrayItem::Prop(hammer.clone()), Some((middle.x, middle.y)));
+    assert_eq!(e.app.scene().actor(&id).unwrap().held.as_deref(), Some(hammer.id.as_str()));
+    assert_eq!(e.app.scene().props.len(), props, "it did not land in the scene as well");
+    let full = frame(&mut e);
+    let changed = empty.pixels().iter().zip(full.pixels()).filter(|(a, b)| a != b).count();
+    assert!(changed > 30, "the prop is seen: {changed}");
+    assert_eq!(e.app.corners(&what, 0.0).unwrap(), box_before, "the frame stays");
+    let saved = serde_json::to_string(&e.app.project).unwrap();
+    let back: zapper_core::Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.scenes[0].actor(&id).unwrap().held, e.app.scene().actor(&id).unwrap().held);
+
+    let shape = catalog.bodyshapes.last().unwrap();
+    let other = Character::from_bodyshape(&catalog, shape, "other", "Other");
+    let before = e.app.scene().actor(&id).unwrap().clone();
+    e.app.swap_character(&id, other);
+    let after = e.app.scene().actor(&id).unwrap().clone();
+    assert_eq!((after.x, after.y, after.held), (before.x, before.y, before.held));
+    assert_eq!((after.character_id.as_str(), after.name.as_str()), ("other", "Other"));
+    e.app.selected = what;
+    (0..3).for_each(|_| e.step(vec![]));
 }

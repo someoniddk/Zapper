@@ -2,16 +2,14 @@
 //! resized and turned where they are.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Vec2,
+    self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 use zapper_assets::swf_import::Mat;
-use zapper_core::ThemeCatalog;
 
 use crate::app::ZapperApp;
 use crate::creator::{category_label, FIGURE};
 use crate::icons::{self, Icon};
-use crate::theme::{self, ACCENT, MUTED, SELECT};
+use crate::theme::{MUTED, SELECT};
 
 /// What the pointer is doing to the open tab's part.
 #[derive(Clone, Copy, Debug)]
@@ -66,45 +64,47 @@ impl ZapperApp {
         parts.clone().find(|(k, _)| k == category).map(|(_, b)| eye.rect(*b))
     }
 
-    pub(crate) fn creator_stage(&mut self, ctx: &egui::Context, catalog: &ThemeCatalog) {
-        let frame = egui::Frame::default().fill(theme::BG).inner_margin(egui::Margin::same(12));
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("CHARACTER CREATOR").size(16.0).strong().color(ACCENT));
-                theme::muted(ui, catalog.name.clone());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (forward, icon, tip) in
-                        [(true, Icon::Redo, "Redo (Ctrl+Y)"), (false, Icon::Undo, "Undo (Ctrl+Z)")]
-                    {
-                        if icons::button(ui, icon, self.creator.can_step(forward), tip).clicked() {
-                            self.creator.step(forward);
-                        }
-                    }
-                    ui.separator();
-                    for (close, name) in [(true, "Face"), (false, "Whole body")] {
-                        if ui.selectable_label(self.creator.close_up == close, name).clicked() {
-                            self.creator.close_up = close;
-                        }
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            let (outer, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-            let width = outer.width().min((outer.height() - 22.0) * 550.0 / 360.0).max(160.0);
-            let rect = Rect::from_center_size(outer.center(), Vec2::new(width, width * 360.0 / 550.0));
-            let pixels = (width * ctx.pixels_per_point()).round().clamp(160.0, 1600.0) as u32;
-            self.render_creator_preview(ctx, pixels);
-
-            ui.painter().rect_filled(rect.expand(4.0), 8.0, Color32::from_rgb(9, 11, 15));
-            if let Some(tex) = &self.creator.preview {
-                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
-            }
+    /// The character in the space that is left, ready to be changed by hand.
+    pub(crate) fn creator_stage(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        let room = Vec2::new(ui.available_width(), ui.available_height() * 0.62);
+        let width = room.x.min(room.y * 550.0 / 360.0).max(160.0);
+        let (outer, _) = ui.allocate_exact_size(Vec2::new(room.x, width * 360.0 / 550.0 + 22.0), Sense::hover());
+        let rect = Rect::from_min_size(
+            Pos2::new(outer.center().x - width * 0.5, outer.top()),
+            Vec2::new(width, width * 360.0 / 550.0),
+        );
+        let pixels = (width * ctx.pixels_per_point()).round().clamp(160.0, 1600.0) as u32;
+        self.render_creator_preview(ctx, pixels);
+        if let Some(tex) = &self.creator.preview {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+        }
+        if !self.creator.trying {
             self.creator_handles(ui, rect);
             let hint = "Click a part to pick it. Drag to move, use the corner to resize, the dot to turn.";
-            let at = rect.center_bottom() + Vec2::new(0.0, 8.0);
-            ui.painter().text(at, Align2::CENTER_TOP, hint, FontId::proportional(12.0), MUTED);
-        });
+            let at = rect.center_bottom() + Vec2::new(0.0, 5.0);
+            ui.painter().text(at, Align2::CENTER_TOP, hint, FontId::proportional(11.5), MUTED);
+        }
+        let spot = |row: f32| {
+            Rect::from_center_size(rect.right_bottom() - Vec2::new(22.0, 22.0 + row * 34.0), Vec2::splat(30.0))
+        };
+        let close = self.creator.close_up;
+        let (icon, tip) = if close {
+            (Icon::ZoomOut, "Show the whole body")
+        } else {
+            (Icon::ZoomIn, "Zoom in on the face")
+        };
+        let mut lens = ui.new_child(egui::UiBuilder::new().max_rect(spot(1.0)));
+        if icons::sized_button(&mut lens, icon, true, tip, 30.0).clicked() {
+            self.creator.close_up = !close;
+        }
+        let mut arrows = ui.new_child(egui::UiBuilder::new().max_rect(spot(0.0)));
+        let can = self.creator.movable() && !self.creator.trying;
+        let tip = "Move, resize and turn this part";
+        if icons::sized_button(&mut arrows, Icon::Move, can, tip, 30.0).clicked() {
+            self.creator.pad = !self.creator.pad;
+        }
     }
 
     fn creator_handles(&mut self, ui: &mut egui::Ui, rect: Rect) {

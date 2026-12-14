@@ -62,6 +62,19 @@ preview and the exported video are the same.
 ## Editing
 
 - Movements snap to 3 frames. The shortest scene is 6 frames.
+- Changing the length of a scene or an object never changes the speed of anything.
+  What lasted until the end of the scene still does, walking off and fading out stay
+  at the end, and everything else keeps its time. Somebody who has arrived stands
+  still instead of walking on the spot.
+- A scene grows when a line, a sound effect or an effect is added that ends later.
+  Music does not count. It does not get shorter than what is in it, unless **Shift**
+  is held while its end is dragged.
+- An effect that is seen once, such as an explosion, lasts as long as its artwork.
+- Only the speed field of an action or a prop makes it play slower or faster.
+- Objects snap to the edges and middles of others, to the screen and to equal gaps,
+  within 6 points on the screen. **Ctrl** moves freely.
+- A prop in the hand follows the hand spot of the action, at the size and angle the
+  artwork gives it. Actions without such a spot do not show it.
 - **Add scene** starts with everybody where the last scene left them.
 
 ## Known differences

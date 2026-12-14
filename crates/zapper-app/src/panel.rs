@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Vec2};
 use zapper_core::{
-    ActionCue, AssetKind, CameraKey, Character, CharacterKind, MotionPoint, Scene,
+    ActionCue, AssetEntry, AssetKind, CameraKey, Character, CharacterKind, MotionPoint, Scene,
 };
 
 use crate::app::{bubble_kind_name, truncate, PanelTab, Selection, TrayTab, ZapperApp};
@@ -35,6 +35,30 @@ fn number(
     let changed = ui.add(field).changed();
     ui.end_row();
     changed
+}
+
+/// Something for a character's hand rather than the scene.
+pub(crate) fn holdable(entry: &AssetEntry) -> bool {
+    entry.tags.iter().any(|t| t == "holdable")
+}
+
+/// How fast an animation plays, in percent of how it was drawn.
+fn speed_field(ui: &mut egui::Ui, speed: &mut f32) -> bool {
+    let shown = zapper_core::playing_speed(*speed);
+    let mut percent = shown * 100.0;
+    let limits = *zapper_core::SPEEDS.start() * 100.0..=*zapper_core::SPEEDS.end() * 100.0;
+    let field = egui::DragValue::new(&mut percent).speed(1.0).range(limits).max_decimals(0).suffix("%");
+    let tip = "How fast the animation plays";
+    let r = ui.add(field).on_hover_text(tip);
+    if r.changed() {
+        *speed = percent / 100.0;
+    }
+    let reset = (shown - 1.0).abs() > 0.005
+        && ui.small_button("Normal").on_hover_text("Back to 100%").clicked();
+    if reset {
+        *speed = 1.0;
+    }
+    r.changed() || reset
 }
 
 fn fields(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
@@ -100,7 +124,7 @@ impl ZapperApp {
         let tabs: &[(PanelTab, &str)] = match what {
             Selection::Actor(_) => &[
                 (PanelTab::Actions, "ACTIONS"),
-                (PanelTab::Voice, "VOICE"),
+                (PanelTab::Voice, "DIALOG"),
                 (PanelTab::Moves, "ENTER/EXIT"),
                 (PanelTab::More, "MORE"),
             ],
@@ -228,6 +252,9 @@ impl ZapperApp {
                 }
             }
             let layered = moves || matches!(what, Selection::Bubble(_) | Selection::Effect(_));
+            if let Selection::Actor(id) = &what {
+                self.swap_menu(ui, id, side);
+            }
             if moves {
                 let has = edit::motion(self.scene(), &what).is_some();
                 let tip = if has { "Remove the movement" } else { "Add a movement" };
@@ -265,6 +292,70 @@ impl ZapperApp {
         });
     }
 
+    /// Choose somebody else to play this part.
+    fn swap_menu(&mut self, ui: &mut egui::Ui, id: &str, side: f32) {
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = Vec2::ZERO;
+            ui.spacing_mut().interact_size.y = side;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            let gap = " ".repeat((side / 4.0) as usize);
+            let menu = ui.menu_button(gap, |ui| {
+                ui.set_min_width(170.0);
+                let theme = self.catalog.id.clone();
+                let mine: Vec<Character> = self.library.of_theme(&theme).cloned().collect();
+                let kept = |c: &&Character| !mine.iter().any(|m| m.id == c.id);
+                let cast: Vec<Character> = self.project.cast.iter().filter(kept).cloned().collect();
+                let mut pick = None;
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for (title, list) in [("In this video", cast), ("My characters", mine)] {
+                        if list.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(title).color(MUTED));
+                        for c in list {
+                            if ui.button(truncate(&c.name, 28)).clicked() {
+                                pick = Some(c);
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+                if let Some(c) = pick {
+                    self.swap_character(id, c);
+                }
+            });
+            let spot = Rect::from_center_size(menu.response.rect.center(), Vec2::splat(side * 0.66));
+            let color = if menu.response.hovered() { Color32::WHITE } else { Color32::from_rgb(190, 203, 232) };
+            icons::paint(ui.painter(), Icon::Swap, spot, color);
+            menu.response.on_hover_text("Swap with another character");
+        });
+    }
+
+    /// Somebody else takes over a part: the same place, movement and lines.
+    /// Actions they do not know become standing.
+    pub(crate) fn swap_character(&mut self, id: &str, character: Character) {
+        let known: Vec<String> = self.actions_of(&character).into_iter().map(|a| a.0).collect();
+        let rest = match character.kind {
+            CharacterKind::Prebuilt => {
+                let id = character.prebuilt_id.as_deref().unwrap_or_default();
+                self.catalog.prebuilt(id).map(|p| p.default_action.clone())
+            }
+            _ => self.catalog.bodyshape(&character.bodyshape).map(|b| b.default_action.clone()),
+        };
+        let rest = rest.filter(|r| !r.is_empty()).unwrap_or_else(|| "stand".into());
+        self.project.ensure_cast(character.clone());
+        if let Some(a) = self.scene_mut().actor_mut(id) {
+            a.character_id = character.id;
+            a.name = character.name;
+            for cue in a.cues.iter_mut().filter(|c| !known.contains(&c.action_id)) {
+                cue.action_id = rest.clone();
+                cue.facial_id = None;
+            }
+        }
+        self.mark_dirty();
+    }
+
     pub(crate) fn character_of(&self, actor_id: &str) -> Option<Character> {
         let actor = self.scene().actor(actor_id)?;
         self.project.character(&actor.character_id).cloned()
@@ -273,7 +364,7 @@ impl ZapperApp {
     // -- Characters --------------------------------------------------------
 
     /// Id, name and group of everything a character can do.
-    fn actions_of(&self, character: &Character) -> Vec<(String, String, String)> {
+    pub(crate) fn actions_of(&self, character: &Character) -> Vec<(String, String, String)> {
         let catalog = &self.catalog;
         if character.kind == CharacterKind::Prebuilt {
             let id = character.prebuilt_id.as_deref().unwrap_or_default();
@@ -292,7 +383,7 @@ impl ZapperApp {
         all
     }
 
-    fn facials_of(&self, character: &Character) -> Vec<(String, String)> {
+    pub(crate) fn facials_of(&self, character: &Character) -> Vec<(String, String)> {
         let catalog = &self.catalog;
         if character.kind == CharacterKind::Prebuilt {
             let id = character.prebuilt_id.as_deref().unwrap_or_default();
@@ -350,7 +441,7 @@ impl ZapperApp {
         let full = ui.available_rect_before_wrap();
         ui.advance_cursor_after_rect(full);
         let side = 104.0;
-        let (body, foot) = full.split_top_bottom_at_y(full.bottom() - 84.0);
+        let (body, foot) = full.split_top_bottom_at_y(full.bottom() - 153.0);
 
         // Groups on the left.
         let list = body.with_max_x(body.left() + side);
@@ -401,6 +492,7 @@ impl ZapperApp {
                         c.action_id = action;
                         // A newly chosen action starts from its beginning.
                         c.phase = 0.0;
+                        c.speed = 1.0;
                     });
                 }
             });
@@ -408,9 +500,9 @@ impl ZapperApp {
 
         // Expression and the list of changes during the scene.
         let left = foot.with_max_x(foot.left() + side);
-        for (i, text) in ["Expression", "In this scene"].iter().enumerate() {
+        for (i, text) in ["Expression", "Handheld", "Speed", "In this scene"].iter().enumerate() {
             ui.painter().text(
-                left.left_top() + Vec2::new(8.0, 22.0 + 40.0 * i as f32),
+                left.left_top() + Vec2::new(8.0, 21.0 + 35.0 * i as f32),
                 egui::Align2::LEFT_CENTER,
                 *text,
                 egui::FontId::proportional(12.5),
@@ -421,6 +513,15 @@ impl ZapperApp {
         ui.painter().rect_filled(foot.with_min_x(left.right()), 0.0, theme::PANEL_ALT);
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
             ui.horizontal(|ui| self.expression_menu(ui, id, &character, &look, &cue));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| self.held_menu(ui, id, &character));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let mut speed = cue.speed;
+                if speed_field(ui, &mut speed) {
+                    self.change_cue(id, |c| c.speed = speed);
+                }
+            });
             ui.add_space(2.0);
             egui::ScrollArea::horizontal().id_salt("cues").show(ui, |ui| {
                 ui.horizontal(|ui| self.cue_chips(ui, id, &actions));
@@ -484,6 +585,64 @@ impl ZapperApp {
         }
     }
 
+    /// What the character has in their hand.
+    fn held_menu(&mut self, ui: &mut egui::Ui, id: &str, character: &Character) {
+        let catalog = self.catalog.clone();
+        let held = self.scene().actor(id).and_then(|a| a.held.clone());
+        let same = |p: &AssetEntry| held.as_ref().is_some_and(|h| *h == p.id);
+        let now = catalog.props.iter().find(|p| same(p));
+        if let Some(texture) = now.and_then(|p| self.clip_thumb(p, AssetKind::Prop)) {
+            ui.add(egui::Image::new((texture.id(), Vec2::splat(30.0))));
+        }
+        let name = match (now, &held) {
+            (Some(p), _) => p.name.clone(),
+            (None, Some(_)) => "From the movie".into(),
+            _ => "Nothing".into(),
+        };
+        let can = character.kind == CharacterKind::Modular;
+        let mut pick = None;
+        ui.add_enabled_ui(can, |ui| {
+            let menu = egui::ComboBox::from_id_salt("held").selected_text(truncate(&name, 20)).width(150.0);
+            menu.height(360.0).show_ui(ui, |ui| {
+                if ui.selectable_label(held.is_none(), "Nothing").clicked() {
+                    pick = Some(None);
+                }
+                for p in catalog.props.iter().filter(|p| holdable(p)) {
+                    if ui.selectable_label(same(p), &p.name).clicked() {
+                        pick = Some(Some(p.id.clone()));
+                    }
+                }
+            });
+        });
+        if held.is_some() && icons::button(ui, Icon::Close, true, "Put it away").clicked() {
+            pick = Some(None);
+        }
+        if held.is_some() && can && !self.holding(id) {
+            let text = RichText::new("Hidden").size(11.0).color(MUTED);
+            let tip = "The artwork of this action has no place for something in the hand. It shows in other actions.";
+            ui.add(egui::Label::new(text).truncate()).on_hover_text(tip);
+        }
+        if let Some(prop) = pick {
+            self.hold(id, prop.as_deref());
+        }
+    }
+
+    /// Whether the prop is seen right now.
+    fn holding(&mut self, id: &str) -> bool {
+        let t = self.local_time();
+        let scene = &self.project.scenes[self.scene_index];
+        let drawn = scene.actor(id).and_then(|a| self.renderer.anatomy(&self.project, a, t));
+        drawn.is_some_and(|a| a.parts.iter().any(|(k, _)| k == "GoProp"))
+    }
+
+    /// Put a prop into a character's hand, or take it away.
+    pub(crate) fn hold(&mut self, id: &str, prop: Option<&str>) {
+        if let Some(a) = self.scene_mut().actor_mut(id) {
+            a.held = prop.map(str::to_string);
+        }
+        self.mark_dirty();
+    }
+
     /// One button for each change of action, and one to add a change.
     fn cue_chips(&mut self, ui: &mut egui::Ui, id: &str, actions: &[(String, String, String)]) {
         let Some(actor) = self.scene().actor(id) else {
@@ -539,7 +698,7 @@ impl ZapperApp {
         };
         if icons::sized_button(ui, Icon::Plus, !taken, tip, 22.0).clicked() {
             let like = current.map_or_else(|| standing(now), |i| cues[i].clone());
-            let phase = like.phase + (now - like.time).max(0.0);
+            let phase = like.played(now);
             if let Some(a) = self.scene_mut().actor_mut(id) {
                 a.cues.push(ActionCue { time: now, phase, ..like });
             }
@@ -759,6 +918,9 @@ impl ZapperApp {
             changed |= ui.add(egui::DragValue::new(&mut p.layer)).changed();
             ui.end_row();
             changed |= timing(ui, &mut p.start, &mut p.duration, length);
+            ui.label("Speed");
+            changed |= ui.horizontal(|ui| speed_field(ui, &mut p.speed)).inner;
+            ui.end_row();
         });
         changed |= ui.checkbox(&mut p.hidden, "Hidden").changed();
         if !changed {
@@ -926,6 +1088,7 @@ impl ZapperApp {
         fields(ui, "sound", |ui| {
             number(ui, "Starts at", &mut sound.start, 0.05, TIME, " s");
             number(ui, "Length", &mut sound.duration, 0.05, 0.1..=3600.0, " s");
+            number(ui, "Skip", &mut sound.trim, 0.05, 0.0..=3600.0, " s");
             number(ui, "Fade in", &mut sound.fade_in, 0.05, 0.0..=60.0, " s");
             number(ui, "Fade out", &mut sound.fade_out, 0.05, 0.0..=60.0, " s");
             ui.label("Volume");
@@ -940,13 +1103,7 @@ impl ZapperApp {
             if on {
                 self.audition.stop();
             } else {
-                let store = self.project_store();
-                let file = sound.file.as_deref();
-                let path = zapper_audio::AudioMixer::resolve_sound(&store, &self.catalog, &sound.asset_id, file);
-                match path {
-                    Some(p) => self.audition.play_file(&key, p, sound.volume, ui.ctx()),
-                    None => self.set_status(format!("The file for {} is missing.", sound.name)),
-                }
+                self.play_clip(ui.ctx(), &sound, 0.0);
             }
         }
         theme::muted(ui, "\"Starts at\" counts from the start of the scene the sound is in.");
@@ -964,8 +1121,11 @@ impl ZapperApp {
             ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
         });
         fields(ui, "scene", |ui| {
-            let length = &mut self.scene_mut().duration;
-            changed |= number(ui, "Duration", length, 0.05, SHORTEST_SCENE..=240.0, " s");
+            let mut length = self.scene().duration;
+            if number(ui, "Duration", &mut length, 0.05, SHORTEST_SCENE..=240.0, " s") {
+                self.set_scene_length(i, length);
+                changed = true;
+            }
         });
         if changed {
             self.mark_dirty();
@@ -1132,6 +1292,7 @@ fn standing(time: f32) -> ActionCue {
         facial_id: None,
         looped: true,
         phase: 0.0,
+        speed: 1.0,
     }
 }
 

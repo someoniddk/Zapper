@@ -3529,6 +3529,7 @@ name = "zapper-audio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde_json",
  "zapper-assets",
  "zapper-core",
 ]

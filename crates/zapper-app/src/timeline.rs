@@ -9,10 +9,10 @@ use eframe::egui::{
     TextureHandle, Vec2,
 };
 use zapper_audio::AudioMixer;
-use zapper_core::Project;
+use zapper_core::{Project, Scene, SoundClip, SpeechCue};
 
 use crate::app::{bubble_kind_name, truncate, Selection, ZapperApp};
-use crate::edit::{self, FRAME, SHORTEST_SCENE};
+use crate::edit::{self, Edge, FRAME, SHORTEST_SCENE};
 use crate::icons::{self, Icon};
 use crate::stage_ui::AddScene;
 use crate::theme::{self, CARD, MUTED, PANEL, PANEL_ALT, TEAL, TEAL_LIGHT, TEXT};
@@ -20,6 +20,7 @@ use crate::thumbs::Source;
 use crate::waves::{WaveSource, RATE};
 
 const GUTTER: f32 = 46.0;
+const LONGEST_SCENE: f32 = 240.0;
 const RULER_H: f32 = 22.0;
 const SCENE_H: f32 = 66.0;
 const VOICE_H: f32 = 26.0;
@@ -31,7 +32,9 @@ pub(crate) const PANEL_HEIGHT: f32 =
     RULER_H + SCENE_H + VOICE_H + ROW_H * (SOUND_ROWS + 1) as f32 + 16.0;
 
 const VOICE: Color32 = Color32::from_rgb(86, 140, 52);
-const SOUND: Color32 = Color32::from_rgb(48, 98, 160);
+const SOUND: Color32 = Color32::from_rgb(34, 112, 146);
+/// Sound effects are purple, music is blue.
+const EFFECT_SOUND: Color32 = Color32::from_rgb(112, 78, 160);
 
 /// Pictures of the scenes, redrawn shortly after a scene changes.
 #[derive(Default)]
@@ -48,6 +51,18 @@ pub(crate) struct Grabbed {
     id: egui::Id,
     value: f32,
     x: f32,
+    held: Held,
+}
+
+/// What is dragged, as it was before. Every step starts from it again, so a
+/// long drag loses nothing.
+#[derive(Clone, Default)]
+pub(crate) enum Held {
+    #[default]
+    Nothing,
+    Scene(Box<Scene>),
+    Sound(Box<SoundClip>),
+    Line(Box<SpeechCue>),
 }
 
 /// Where the timeline is in the window.
@@ -66,12 +81,6 @@ impl Default for Lanes {
             zoom: 1.0,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Part {
-    Body,
-    End,
 }
 
 /// A bar of an object in the open scene.
@@ -100,20 +109,135 @@ impl ZapperApp {
             .then(|| edit::snapped(((pos.x - l.left) / l.zoom).max(0.0)))
     }
 
-    /// Draws at `value` plus however far the pointer dragged since the press.
+    /// `value` plus however far the pointer dragged since the press.
     fn dragged_value(&mut self, ui: &egui::Ui, r: &egui::Response, value: f32) -> Option<f32> {
+        self.dragged(ui, r, value, |_| Held::Nothing).map(|(now, _)| now)
+    }
+
+    fn dragged(
+        &mut self,
+        ui: &egui::Ui,
+        r: &egui::Response,
+        value: f32,
+        hold: impl FnOnce(&Project) -> Held,
+    ) -> Option<(f32, Held)> {
         let zoom = self.timeline_zoom;
         let pointer = ui.input(|i| i.pointer.latest_pos())?.x;
         if r.drag_started_by(egui::PointerButton::Primary) {
             let x = ui.input(|i| i.pointer.press_origin()).map_or(pointer, |p| p.x);
-            self.grabbed = Some(Grabbed { id: r.id, value, x });
+            let held = hold(&self.project);
+            self.grabbed = Some(Grabbed { id: r.id, value, x, held });
         }
         let grabbed = self.grabbed.as_ref().filter(|g| g.id == r.id)?;
         let now = grabbed.value + (pointer - grabbed.x) / zoom;
+        let held = grabbed.held.clone();
         if r.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
             self.grabbed = None;
         }
-        Some(edit::snapped(now))
+        Some((edit::snapped(now), held))
+    }
+
+    /// Whether a sound belongs to its scene. Music just plays along.
+    pub(crate) fn belongs_to_scene(&self, s: &SoundClip) -> bool {
+        const SHORT: f32 = 10.0;
+        !s.looped && (self.is_effect_sound(&s.asset_id) || s.file.is_some() && s.duration <= SHORT)
+    }
+
+    /// A scene with another length, everything in it as fast as before.
+    fn resized(&self, mut scene: Scene, length: f32) -> Scene {
+        edit::resize(&mut scene, length.min(LONGEST_SCENE), self.stage_size(), |actor, cue| {
+            edit::resting_action(&self.project, &self.catalog, actor, cue)
+        });
+        scene
+    }
+
+    /// The shortest a scene can be without cutting something off that is now
+    /// heard or seen to its end.
+    fn shortest(&self, scene: &Scene) -> f32 {
+        let needed = edit::content_end(scene, self.stage_size(), scene.duration, |s| self.belongs_to_scene(s));
+        needed.min(scene.duration).max(SHORTEST_SCENE)
+    }
+
+    /// Give a scene a length, but not less than what is in it needs.
+    pub(crate) fn set_scene_length(&mut self, i: usize, length: f32) {
+        let before = self.project.scenes[i].clone();
+        let shortest = self.shortest(&before);
+        if length < shortest - 0.001 {
+            self.set_status(format!(
+                "This scene needs {shortest:.2} s for what is in it. Hold Shift and drag its end to cut things off."
+            ));
+        }
+        self.project.scenes[i] = self.resized(before, length.max(shortest));
+        self.mark_dirty();
+    }
+
+    /// Make a scene longer if something in it ends at `end` seconds.
+    pub(crate) fn make_room(&mut self, i: usize, end: f32) {
+        let end = (end / edit::SNAP - 0.01).ceil() * edit::SNAP;
+        if end > self.project.scenes[i].duration + 0.001 {
+            let scene = self.project.scenes[i].clone();
+            self.project.scenes[i] = self.resized(scene, end);
+            self.mark_dirty();
+        }
+    }
+
+    /// A sound may go on into the next scene, but not be cut off by the end of
+    /// the movie.
+    fn make_room_for_sound(&mut self, id: &str) {
+        let Some((s, n)) = edit::find_sound(&self.project, id) else { return };
+        let sound = &self.project.scenes[s].sounds[n];
+        if self.belongs_to_scene(sound) {
+            let last = self.project.scenes.len() - 1;
+            let end = self.project.scene_start(s) + sound.start + sound.duration;
+            self.make_room(last, end - self.project.scene_start(last));
+        }
+    }
+
+    /// The two edges of a bar, if it is long enough to have them.
+    fn edges(&self, ui: &egui::Ui, bar: Rect, kind: &str, id: &str) -> [(Edge, egui::Response); 2] {
+        let reach = (bar.width() * 0.3).min(7.0);
+        let left = bar.with_max_x(bar.left() + reach);
+        let right = bar.with_min_x(bar.right() - reach);
+        let grips = [(Edge::Left, left, "start"), (Edge::Right, right, "end")];
+        grips.map(|(edge, spot, name)| {
+            let r = ui.interact(spot, bar_id(&format!("{kind}_{name}"), id), Sense::drag());
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().rect_filled(spot.intersect(bar.shrink(1.0)), 1.0, Color32::from_white_alpha(150));
+            }
+            (edge, r)
+        })
+    }
+
+    /// The classic bubble with the times of what is being changed.
+    fn time_bubble(&self, ui: &egui::Ui, x: f32, top: f32, start: f32, duration: f32, note: &str) {
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("time_bubble"));
+        let painter = ui.ctx().layer_painter(layer);
+        let clock = zapper_core::format_time;
+        let mut text = format!(
+            "Start time: {}\nDuration: {}\nEnd time: {}",
+            clock(start),
+            clock(duration),
+            clock(start + duration)
+        );
+        if !note.is_empty() {
+            text = format!("{text}\n{note}");
+        }
+        let text = painter.layout_no_wrap(text, FontId::proportional(12.0), TEXT);
+        let size = text.size() + Vec2::splat(12.0);
+        let window = ui.ctx().screen_rect();
+        let left = (x - size.x * 0.5).clamp(window.left() + 4.0, (window.right() - size.x - 4.0).max(4.0));
+        let rect = Rect::from_min_size(egui::pos2(left, top - size.y - 8.0), size);
+        painter.rect_filled(rect, 3.0, theme::TRAY_ON);
+        painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, TEAL_LIGHT), StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::splat(6.0), text, TEXT);
+        let line = [egui::pos2(x, top - 8.0), egui::pos2(x, self.lanes.rect.bottom())];
+        painter.line_segment(line, Stroke::new(1.0_f32, TEAL_LIGHT));
+    }
+
+    /// Length of a sound's file, once its waveform has been measured.
+    fn wave_length(&mut self, key: &str) -> Option<f32> {
+        self.waves.ready(key).map(|w| w.len() as f32 / RATE)
     }
 
     pub(crate) fn timeline_ui(&mut self, ui: &mut egui::Ui) {
@@ -192,6 +316,13 @@ impl ZapperApp {
                 ui.set_clip_rect(lanes_clip);
                 let painter = ui.painter().clone();
                 self.ruler(&painter, content.top(), left, lanes_clip);
+                // Scene borders run through all the tracks.
+                let mut x = left;
+                for scene in &self.project.scenes {
+                    x += scene.duration * zoom;
+                    let line = [egui::pos2(x, y_voice), egui::pos2(x, content.bottom())];
+                    painter.line_segment(line, Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 80)));
+                }
                 self.scene_tiles(ui, left, y_scene, lanes_clip);
                 self.voice_bars(ui, left, y_voice, lanes_clip);
                 self.sound_bars(ui, left, y_sound, lanes_clip, &sounds);
@@ -251,6 +382,10 @@ impl ZapperApp {
             }
             ui.separator();
             ui.checkbox(&mut self.timeline_objects, "List every object of the scene");
+            ui.separator();
+            let help = "A scene stays long enough for its sounds, effects and lines. \
+                        Hold Shift while dragging its end to cut them off.";
+            ui.label(RichText::new(help).size(11.0).color(MUTED));
         });
         let rect = menu.response.rect;
         ui.painter().rect_filled(rect, 0.0, PANEL_ALT);
@@ -440,8 +575,9 @@ impl ZapperApp {
                 let grip = Rect::from_min_max(egui::pos2(tile.right() - 4.0, tile.top()), tile.max);
                 painter.rect_filled(grip, 1.0, TEAL_LIGHT);
             }
-            if let Some(length) = self.dragged_value(ui, &end, duration) {
-                resize = Some((i, length.clamp(SHORTEST_SCENE, 240.0)));
+            let hold = |p: &Project| Held::Scene(Box::new(p.scenes[i].clone()));
+            if let Some((length, Held::Scene(before))) = self.dragged(ui, &end, duration, hold) {
+                resize = Some((i, length.clamp(SHORTEST_SCENE, LONGEST_SCENE), before));
             }
             if body.clicked() {
                 self.go_to_scene(i);
@@ -464,7 +600,9 @@ impl ZapperApp {
                 return;
             }
             let name = self.project.scenes.get(i).map(|s| s.name.clone()).unwrap_or_default();
-            body.on_hover_text(format!("{name} · {duration:.2} s"));
+            if !end.hovered() && !end.dragged() {
+                body.on_hover_text(format!("{name} · {duration:.2} s"));
+            }
         }
         // The classic green plus after the last scene.
         let plus = Rect::from_min_size(
@@ -475,6 +613,12 @@ impl ZapperApp {
             .interact(plus, bar_id("add_scene", ""), Sense::click())
             .on_hover_text("Add a scene");
         ui.painter().rect_filled(plus, 2.0, PANEL_ALT);
+        let hatch = ui.painter().with_clip_rect(plus.intersect(ui.clip_rect()));
+        let faint = Stroke::new(1.0_f32, Color32::from_rgb(52, 60, 80));
+        for i in 0..(2.0 * plus.width() / 7.0) as usize + 1 {
+            let x = plus.left() + i as f32 * 7.0;
+            hatch.line_segment([egui::pos2(x, plus.top()), egui::pos2(x - plus.height(), plus.bottom())], faint);
+        }
         let fill = if add.hovered() { TEAL_LIGHT } else { TEAL };
         ui.painter().circle_filled(plus.center(), 15.0, fill);
         let mark = Rect::from_center_size(plus.center(), Vec2::splat(17.0));
@@ -501,11 +645,25 @@ impl ZapperApp {
                 self.move_scene(from, to);
             }
         }
-        if let Some((i, length)) = resize {
-            if (self.project.scenes[i].duration - length).abs() > 0.001 {
-                self.project.scenes[i].duration = length;
+        if let Some((i, length, before)) = resize {
+            let crop = ui.input(|i| i.modifiers.shift);
+            let shortest = self.shortest(&before);
+            let held_back = !crop && length < shortest - 0.001;
+            let length = if crop { length } else { length.max(shortest) };
+            let changed = (self.project.scenes[i].duration - length).abs() > 0.001;
+            if changed || crop && self.grabbed.is_some() {
+                self.project.scenes[i] = self.resized(*before, length);
                 self.scene_index = i;
                 self.seek(self.project.scene_start(i));
+            }
+            if self.grabbed.is_some() {
+                let from = self.project.scene_start(i);
+                let note = match (crop, held_back) {
+                    (true, _) => "Cut off",
+                    (_, true) => "Shift: shorter, cut things off",
+                    _ => "",
+                };
+                self.time_bubble(ui, left + (from + length) * zoom, top, from, length, note);
             }
         }
     }
@@ -554,23 +712,39 @@ impl ZapperApp {
         }
         ui.menu_button("Duration", |ui| {
             let mut pick = None;
-            for seconds in [1.0, 2.5, 5.0, 10.0, 20.0] {
-                if ui.button(format!("{seconds} s")).clicked() {
-                    pick = Some(seconds);
+            let scene = &self.project.scenes[i];
+            let everything =
+                edit::content_end(scene, self.stage_size(), f32::INFINITY, |s| self.belongs_to_scene(s));
+            for (name, end) in [
+                ("Fit to all scene content", everything),
+                ("Fit to speech duration", edit::speech_end(scene)),
+            ] {
+                if ui.add_enabled(end > 0.0, egui::Button::new(name)).clicked() {
+                    pick = Some((end, true));
                     ui.close_menu();
                 }
             }
-            let last_word = speech_end(&self.project, i);
-            let fit = egui::Button::new("As long as the voices");
-            if ui.add_enabled(last_word > 0.0, fit).clicked() {
-                pick = Some((last_word / edit::SNAP).ceil() * edit::SNAP);
-                ui.close_menu();
+            ui.separator();
+            for seconds in [1.0, 2.0, 4.0, 6.0, 10.0, 20.0] {
+                let name = if seconds == 1.0 { "1 sec".to_string() } else { format!("{seconds} secs") };
+                if ui.button(name).clicked() {
+                    pick = Some((seconds, false));
+                    ui.close_menu();
+                }
             }
-            if let Some(seconds) = pick {
-                self.project.scenes[i].duration = seconds.max(SHORTEST_SCENE);
+            if let Some((seconds, exactly)) = pick {
+                if exactly {
+                    self.project.scenes[i] = self.resized(self.project.scenes[i].clone(), seconds);
+                } else {
+                    self.set_scene_length(i, seconds);
+                }
                 self.go_to_scene(i);
             }
         });
+        if edit::has_speeds(&self.project.scenes[i]) && item(ui, "Normal animation speed", true) {
+            edit::normal_speeds(&mut self.project.scenes[i]);
+            self.go_to_scene(i);
+        }
         if item(ui, "Preview from here", true) {
             self.open_preview(self.project.scene_start(i));
         }
@@ -581,7 +755,9 @@ impl ZapperApp {
     fn voice_bars(&mut self, ui: &mut egui::Ui, left: f32, top: f32, clip: Rect) {
         let zoom = self.timeline_zoom;
         let mut moved = None;
+        let mut cropped = None;
         let mut pick = None;
+        let mut menu = None;
         let mut start = 0.0;
         for (s, scene) in self.project.scenes.clone().iter().enumerate() {
             for actor in &scene.actors {
@@ -603,14 +779,33 @@ impl ZapperApp {
                             None => WaveSource::Speech(Box::new(cue.clone())),
                         })
                     });
-                    let wave = wave.as_deref().map(|w| (w.as_slice(), false));
+                    let whole = wave.as_ref().map(|w| w.len() as f32 / RATE);
+                    let wave = wave.as_deref().map(|w| (from_second(w, cue.trim), false));
                     paint_bar(&ui.painter().with_clip_rect(clip), bar, VOICE, on, &cue.text, wave, zoom);
+                    let key = format!("{}:{}:{n}", scene.id, actor.id);
+                    for (edge, grip) in self.edges(ui, bar, "voice", &key) {
+                        let value = cue.time + if edge == Edge::Right { cue.duration } else { 0.0 };
+                        let hold = |_: &Project| Held::Line(Box::new(cue.clone()));
+                        if let Some((at, Held::Line(before))) = self.dragged(ui, &grip, value, hold) {
+                            let line = cropped_line(*before, edge, at, whole);
+                            let from = start + actor.start + line.time;
+                            let x = if edge == Edge::Left { from } else { from + line.duration };
+                            self.time_bubble(ui, left + x * zoom, top, from, line.duration, "Crop");
+                            cropped = Some((s, actor.id.clone(), n, line));
+                        }
+                    }
                     if r.clicked() {
                         pick = Some((s, actor.id.clone()));
                     }
                     if let Some(time) = self.dragged_value(ui, &r, cue.time) {
                         moved = Some((s, actor.id.clone(), n, time.max(0.0)));
                     }
+                    r.context_menu(|ui| {
+                        if let Some(choice) = line_menu(ui, cue) {
+                            menu = Some((s, actor.id.clone(), n, choice));
+                            ui.close_menu();
+                        }
+                    });
                     r.on_hover_text(format!("{}: {}", actor.name, cue.text));
                 }
             }
@@ -621,11 +816,26 @@ impl ZapperApp {
             self.selected = Selection::Actor(id);
             self.panel_tab = crate::app::PanelTab::Voice;
         }
+        if let Some((s, id, n, line)) = cropped {
+            if let Some(cue) = self.project.scenes[s].actor_mut(&id).and_then(|a| a.speech.get_mut(n)) {
+                *cue = line;
+            }
+            self.mark_dirty();
+            if self.grabbed.is_none() {
+                self.make_room(s, edit::speech_end(&self.project.scenes[s]));
+            }
+        }
+        if let Some((s, id, n, choice)) = menu {
+            self.do_to_line(ui.ctx(), s, &id, n, choice);
+        }
         if let Some((s, id, n, time)) = moved {
             if let Some(cue) = self.project.scenes[s].actor_mut(&id).and_then(|a| a.speech.get_mut(n)) {
                 cue.time = time;
             }
             self.mark_dirty();
+            if self.grabbed.is_none() {
+                self.make_room(s, edit::speech_end(&self.project.scenes[s]));
+            }
         }
     }
 
@@ -663,42 +873,76 @@ impl ZapperApp {
                 continue;
             }
             let body = ui.interact(rect, bar_id("sound", &bar.id), Sense::click_and_drag());
-            let edge = rect.with_min_x((rect.right() - 6.0).max(rect.center().x));
-            let end = ui.interact(edge, bar_id("sound_end", &bar.id), Sense::drag());
             let on = self.selected == Selection::Sound(bar.id.clone());
-            let key = format!("sound:{}:{}", sound.asset_id, sound.file.as_deref().unwrap_or(""));
+            let key = sound_key(&sound);
             let (store, catalog) = (self.project_store(), self.catalog.clone());
             let wave = self.waves.get(&key, || {
                 let file = sound.file.as_deref();
                 AudioMixer::resolve_sound(&store, &catalog, &sound.asset_id, file).map(WaveSource::File)
             });
-            let wave = wave.as_deref().map(|w| (w.as_slice(), sound.looped));
-            paint_bar(&ui.painter().with_clip_rect(clip), rect, SOUND, on, &sound.name, wave, zoom);
+            let whole = wave.as_ref().map(|w| w.len() as f32 / RATE);
+            // A repeating sound goes back to the beginning of its file.
+            let turned: Option<Vec<f32>> = wave.as_deref().filter(|_| sound.looped).map(|w| {
+                let mut w = w.clone();
+                let by = ((sound.trim * RATE) as usize) % w.len().max(1);
+                w.rotate_left(by);
+                w
+            });
+            let wave = match (&turned, wave.as_deref()) {
+                (Some(w), _) => Some((w.as_slice(), true)),
+                (None, Some(w)) => Some((from_second(w, sound.trim), false)),
+                _ => None,
+            };
+            let color = if self.is_effect_sound(&sound.asset_id) { EFFECT_SOUND } else { SOUND };
+            paint_bar(&ui.painter().with_clip_rect(clip), rect, color, on, &sound.name, wave, zoom);
+            let scene_start = self.project.scene_start(s);
             if body.clicked() {
                 self.selected = Selection::Sound(bar.id.clone());
             }
             if let Some(time) = self.dragged_value(ui, &body, bar.start) {
                 self.selected = Selection::Sound(bar.id.clone());
                 edit::move_sound(&mut self.project, &bar.id, time);
-            }
-            if end.hovered() || end.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-            if let Some(length) = self.dragged_value(ui, &end, sound.duration) {
-                if let Some((s, n)) = edit::find_sound(&self.project, &bar.id) {
-                    self.project.scenes[s].sounds[n].duration = length.max(6.0 * FRAME);
+                if self.grabbed.is_none() {
+                    self.make_room_for_sound(&bar.id);
                 }
             }
-            let mut delete = false;
-            body.context_menu(|ui| {
-                if ui.button("Delete").clicked() {
-                    delete = true;
-                    ui.close_menu();
+            for (edge, grip) in self.edges(ui, rect, "sound", &bar.id) {
+                let value = bar.start + if edge == Edge::Right { sound.duration } else { 0.0 };
+                let hold = |_: &Project| {
+                    let mut before = sound.clone();
+                    // Counted from the start of the movie: the beginning may
+                    // move into another scene.
+                    before.start += scene_start;
+                    Held::Sound(Box::new(before))
+                };
+                if let Some((at, Held::Sound(mut now))) = self.dragged(ui, &grip, value, hold) {
+                    edit::crop_sound(&mut now, edge, at, whole);
+                    let x = if edge == Edge::Left { now.start } else { now.start + now.duration };
+                    self.time_bubble(ui, left + x * zoom, rect.top(), now.start, now.duration, "Crop");
+                    if let Some((s, n)) = edit::find_sound(&self.project, &bar.id) {
+                        let start = now.start;
+                        self.project.scenes[s].sounds[n] = *now;
+                        edit::move_sound(&mut self.project, &bar.id, start);
+                    }
+                    if self.grabbed.is_none() {
+                        self.make_room_for_sound(&bar.id);
+                    }
+                    self.selected = Selection::Sound(bar.id.clone());
                 }
-            });
-            if delete {
-                self.selected = Selection::Sound(bar.id.clone());
-                self.delete_selected();
+            }
+            let mut choice = None;
+            // Where the menu was opened is where "Play @" and "Split" mean.
+            let spot = bar_id("sound_menu_at", &bar.id);
+            if body.secondary_clicked() {
+                let x = body.interact_pointer_pos().map_or(rect.left(), |p| p.x);
+                ui.data_mut(|d| d.insert_temp(spot, ((x - left) / zoom - bar.start).max(0.0)));
+            }
+            let at = ui.data(|d| d.get_temp::<f32>(spot)).unwrap_or(0.0);
+            let playing = self.audition.is_playing(&format!("clip:{}", bar.id));
+            body.context_menu(|ui| choice = sound_menu(ui, &sound, at, playing));
+            if let Some(choice) = choice {
+                self.do_to_sound(ui.ctx(), &bar.id, at, choice);
+                return;
             }
             body.on_hover_text(&sound.name);
         }
@@ -761,8 +1005,6 @@ impl ZapperApp {
             );
             let key = format!("{:?}", bar.what);
             let body = ui.interact(rect, bar_id("object", &key), Sense::click_and_drag());
-            let edge = rect.with_min_x((rect.right() - 6.0).max(rect.center().x));
-            let end = ui.interact(edge, bar_id("object_end", &key), Sense::drag());
             let on = self.selected == bar.what;
             paint_bar(&ui.painter().with_clip_rect(clip), rect, bar.color, on, &bar.name, None, zoom);
             if body.clicked() {
@@ -770,44 +1012,307 @@ impl ZapperApp {
             }
             if let Some(at) = self.dragged_value(ui, &body, bar.start) {
                 let at = at.clamp(0.0, (length - FRAME).max(0.0));
-                self.set_times(&bar.what, Part::Body, at);
+                self.set_start(&bar.what, at);
+                if self.grabbed.is_none() && bar.duration > 0.0 {
+                    self.make_room(self.scene_index, at + bar.duration);
+                }
             }
-            if end.hovered() || end.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-            if let Some(time) = self.dragged_value(ui, &end, duration) {
-                self.set_times(&bar.what, Part::End, time.max(3.0 * FRAME));
+            for (edge, grip) in self.edges(ui, rect, "object", &key) {
+                let value = bar.start + if edge == Edge::Right { duration } else { 0.0 };
+                let hold = |p: &Project| Held::Scene(Box::new(p.scenes[self.scene_index].clone()));
+                let hold = hold(&self.project);
+                if let Some((at, Held::Scene(mut scene))) = self.dragged(ui, &grip, value, |_| hold) {
+                    let end = scene.duration;
+                    if edge == Edge::Right && at > end + 8.0 / zoom {
+                        // Pulled past the end of the scene, it takes the end along.
+                        *scene = self.resized(*scene, at);
+                    }
+                    let at = at.min(scene.duration);
+                    edit::drag_edge(&mut scene, &bar.what, edge, at);
+                    *self.scene_mut() = *scene;
+                    self.selected = bar.what.clone();
+                    self.mark_dirty();
+                    let (from, to) = self.times_of(&bar.what).unwrap_or((0.0, length));
+                    let x = if edge == Edge::Left { from } else { to };
+                    let note = if to > length + 0.001 { "The scene gets longer" } else { "" };
+                    self.time_bubble(ui, left + (start + x) * zoom, rect.top(), start + from, to - from, note);
+                }
             }
             body.on_hover_text(&bar.name);
         }
     }
 
-    fn set_times(&mut self, what: &Selection, part: Part, value: f32) {
+    /// When an object of the open scene comes and goes.
+    fn times_of(&self, what: &Selection) -> Option<(f32, f32)> {
+        let scene = self.scene();
+        let (start, duration) = match what {
+            Selection::Actor(id) => scene.actor(id).map(|o| (o.start, o.duration)),
+            Selection::Prop(id) => scene.props.iter().find(|o| o.id == *id).map(|o| (o.start, o.duration)),
+            Selection::Bubble(id) => scene.bubbles.iter().find(|o| o.id == *id).map(|o| (o.start, o.duration)),
+            Selection::Effect(id) => scene.effects.iter().find(|o| o.id == *id).map(|o| (o.start, o.duration)),
+            _ => None,
+        }?;
+        Some((start, if duration > 0.0 { start + duration } else { scene.duration }))
+    }
+
+    fn set_start(&mut self, what: &Selection, value: f32) {
         let scene = self.scene_mut();
-        let times = match what {
-            Selection::Actor(id) => scene.actor_mut(id).map(|o| (&mut o.start, &mut o.duration)),
+        match what {
+            Selection::Actor(id) => {
+                if let Some(o) = scene.actor_mut(id) {
+                    o.start = value;
+                }
+            }
             Selection::Prop(id) => {
-                let found = scene.props.iter_mut().find(|o| o.id == *id);
-                found.map(|o| (&mut o.start, &mut o.duration))
+                if let Some(o) = scene.props.iter_mut().find(|o| o.id == *id) {
+                    // Its movement counts from the start of the scene.
+                    let by = value - o.start;
+                    o.motion.iter_mut().flat_map(|m| &mut m.keys).for_each(|k| k.t += by);
+                    o.start = value;
+                }
             }
             Selection::Bubble(id) => {
-                let found = scene.bubbles.iter_mut().find(|o| o.id == *id);
-                found.map(|o| (&mut o.start, &mut o.duration))
+                if let Some(o) = scene.bubbles.iter_mut().find(|o| o.id == *id) {
+                    o.start = value;
+                }
             }
             Selection::Effect(id) => {
-                let found = scene.effects.iter_mut().find(|o| o.id == *id);
-                found.map(|o| (&mut o.start, &mut o.duration))
+                if let Some(o) = scene.effects.iter_mut().find(|o| o.id == *id) {
+                    o.start = value;
+                }
             }
-            _ => None,
+            _ => {}
+        }
+        self.mark_dirty();
+    }
+
+    fn is_effect_sound(&self, asset_id: &str) -> bool {
+        let found = self.catalog.sounds.iter().find(|s| s.id == asset_id || s.file == asset_id);
+        found.is_some_and(|s| s.subtype == "soundeffect")
+    }
+
+    fn do_to_sound(&mut self, ctx: &egui::Context, id: &str, at: f32, choice: SoundChoice) {
+        let Some((s, n)) = edit::find_sound(&self.project, id) else { return };
+        self.selected = Selection::Sound(id.to_string());
+        let whole = self.wave_length(&sound_key(&self.project.scenes[s].sounds[n]));
+        let movie = self.duration();
+        let sound = &mut self.project.scenes[s].sounds[n];
+        match choice {
+            SoundChoice::Play(from) => {
+                let sound = sound.clone();
+                self.play_clip(ctx, &sound, from);
+                return;
+            }
+            SoundChoice::Pause => {
+                self.audition.stop();
+                return;
+            }
+            SoundChoice::Length(seconds) => {
+                let end = sound.start + seconds;
+                edit::crop_sound(sound, Edge::Right, end, whole);
+            }
+            SoundChoice::AllScenes => {
+                edit::move_sound(&mut self.project, id, 0.0);
+                if let Some((s, n)) = edit::find_sound(&self.project, id) {
+                    let sound = &mut self.project.scenes[s].sounds[n];
+                    sound.trim = 0.0;
+                    edit::crop_sound(sound, Edge::Right, movie, whole);
+                }
+            }
+            SoundChoice::Reset => {
+                (sound.trim, sound.looped) = (0.0, false);
+                if let Some(whole) = whole {
+                    sound.duration = whole;
+                }
+            }
+            SoundChoice::Volume(v) => sound.volume = v,
+            SoundChoice::Fade(seconds) => {
+                let seconds = seconds.min(sound.duration * 0.5);
+                (sound.fade_in, sound.fade_out) = (seconds, seconds);
+            }
+            SoundChoice::Duplicate => {
+                let mut copy = sound.clone();
+                copy.id = zapper_core::new_id("sound");
+                let id = copy.id.clone();
+                self.project.scenes[s].sounds.push(copy);
+                self.selected = Selection::Sound(id);
+            }
+            SoundChoice::Split => {
+                let at = sound.start + edit::snapped(at);
+                match edit::split_sound(&mut self.project.scenes[s], n, at) {
+                    Some(id) => {
+                        // The second half belongs to the scene it starts in.
+                        let start = self.project.scene_start(s) + at;
+                        edit::move_sound(&mut self.project, &id, start);
+                    }
+                    None => self.set_status("Right-click further from the ends of the sound to split it."),
+                }
+            }
+            SoundChoice::Remove => self.delete_selected(),
+        }
+        self.mark_dirty();
+    }
+
+    /// Listen to a sound as it is cut, starting `from` seconds into it.
+    pub(crate) fn play_clip(&mut self, ctx: &egui::Context, sound: &SoundClip, from: f32) {
+        let store = self.project_store();
+        let file = sound.file.as_deref();
+        match AudioMixer::resolve_sound(&store, &self.catalog, &sound.asset_id, file) {
+            Some(path) => self.audition.play_clip(&format!("clip:{}", sound.id), path, sound, from, ctx),
+            None => self.set_status(format!("The file for {} is missing.", sound.name)),
+        }
+    }
+
+    fn do_to_line(&mut self, ctx: &egui::Context, s: usize, id: &str, n: usize, choice: LineChoice) {
+        let Some(cue) = self.project.scenes[s].actor_mut(id).and_then(|a| a.speech.get_mut(n)) else {
+            return;
         };
-        if let Some((start, duration)) = times {
-            match part {
-                Part::Body => *start = value,
-                Part::End => *duration = value,
+        match choice {
+            LineChoice::Play => {
+                let cue = cue.clone();
+                self.audition.play_line(&format!("line:{id}:{n}"), &cue, ctx);
+                return;
+            }
+            LineChoice::Change => {
+                self.go_to_scene(s);
+                self.selected = Selection::Actor(id.to_string());
+                self.panel_tab = crate::app::PanelTab::Voice;
+                return;
+            }
+            LineChoice::Volume(v) => cue.volume = v,
+            LineChoice::Remove => {
+                if let Some(a) = self.project.scenes[s].actor_mut(id) {
+                    a.speech.remove(n);
+                }
             }
         }
         self.mark_dirty();
     }
+}
+
+/// A line of speech with one edge dragged to `at`. Its words stay in place.
+fn cropped_line(mut cue: SpeechCue, edge: Edge, at: f32, whole: Option<f32>) -> SpeechCue {
+    const SHORTEST: f32 = 3.0 * FRAME;
+    let end = cue.time + cue.duration;
+    match edge {
+        Edge::Left => {
+            let first = (cue.time - cue.trim).max(0.0);
+            let start = at.clamp(first, (end - SHORTEST).max(first));
+            let cut = start - cue.time;
+            cue.crop(cut, end - start);
+            cue.time = start;
+        }
+        Edge::Right => {
+            let most = whole.map_or(cue.duration, |w| (w - cue.trim).max(SHORTEST));
+            let length = (at - cue.time).clamp(SHORTEST, most.max(SHORTEST));
+            cue.crop(0.0, length);
+        }
+    }
+    cue
+}
+
+/// What is left of a waveform after its first seconds.
+fn from_second(wave: &[f32], seconds: f32) -> &[f32] {
+    &wave[((seconds.max(0.0) * RATE) as usize).min(wave.len())..]
+}
+
+fn sound_key(sound: &SoundClip) -> String {
+    format!("sound:{}:{}", sound.asset_id, sound.file.as_deref().unwrap_or(""))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SoundChoice {
+    Play(f32),
+    Pause,
+    Length(f32),
+    AllScenes,
+    Reset,
+    Volume(f32),
+    Fade(f32),
+    Duplicate,
+    Split,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LineChoice {
+    Play,
+    Change,
+    Volume(f32),
+    Remove,
+}
+
+fn volumes(ui: &mut egui::Ui, now: f32) -> Option<f32> {
+    let mut pick = None;
+    ui.label(RichText::new(format!("Volume level ({:.0}%)", now * 100.0)).color(MUTED));
+    for v in [0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0] {
+        if ui.radio((now - v).abs() < 0.005, format!("{:.0}%", v * 100.0)).clicked() {
+            pick = Some(v);
+            ui.close_menu();
+        }
+    }
+    pick
+}
+
+/// The classic right-click menu of a sound.
+fn sound_menu(ui: &mut egui::Ui, sound: &SoundClip, at: f32, playing: bool) -> Option<SoundChoice> {
+    ui.set_min_width(170.0);
+    let mut pick = None;
+    let mut item = |ui: &mut egui::Ui, name: &str, enabled: bool, choice: SoundChoice| {
+        if ui.add_enabled(enabled, egui::Button::new(name)).clicked() {
+            pick = Some(choice);
+            ui.close_menu();
+        }
+    };
+    item(ui, "Play from start", true, SoundChoice::Play(0.0));
+    item(ui, &format!("Play @ {at:.1}s"), true, SoundChoice::Play(at));
+    item(ui, "Pause", playing, SoundChoice::Pause);
+    ui.separator();
+    ui.menu_button("Duration", |ui| {
+        for s in [1.0, 2.0, 5.0, 10.0, 20.0, 30.0] {
+            let name = if s == 1.0 { "1 sec".to_string() } else { format!("{s} secs") };
+            item(ui, &name, true, SoundChoice::Length(s));
+        }
+        ui.separator();
+        item(ui, "All scenes", true, SoundChoice::AllScenes);
+        item(ui, "Reset", true, SoundChoice::Reset);
+    });
+    let mut volume = None;
+    ui.menu_button("Volume", |ui| {
+        volume = volumes(ui, sound.volume);
+        ui.separator();
+        if sound.fade_in > 0.0 || sound.fade_out > 0.0 {
+            item(ui, "Remove Fading", true, SoundChoice::Fade(0.0));
+        } else {
+            item(ui, "Add Default Fading", true, SoundChoice::Fade(1.0));
+        }
+    });
+    ui.separator();
+    item(ui, "Duplicate", true, SoundChoice::Duplicate);
+    item(ui, "Split", !sound.looped, SoundChoice::Split);
+    item(ui, "Remove", true, SoundChoice::Remove);
+    pick.or(volume.map(SoundChoice::Volume))
+}
+
+fn line_menu(ui: &mut egui::Ui, cue: &SpeechCue) -> Option<LineChoice> {
+    ui.set_min_width(150.0);
+    let mut pick = None;
+    if ui.button("Play").clicked() {
+        pick = Some(LineChoice::Play);
+    }
+    if ui.button("Voice settings").clicked() {
+        pick = Some(LineChoice::Change);
+    }
+    ui.menu_button("Volume", |ui| {
+        if let Some(v) = volumes(ui, cue.volume) {
+            pick = Some(LineChoice::Volume(v));
+        }
+    });
+    ui.separator();
+    if ui.button("Remove").clicked() {
+        pick = Some(LineChoice::Remove);
+    }
+    pick
 }
 
 struct SoundBar {
@@ -830,14 +1335,6 @@ fn assign_rows(bars: &mut [SoundBar]) {
             None => ends.push(end),
         }
     }
-}
-
-/// When the last line of a scene ends, or 0 if nobody speaks.
-fn speech_end(project: &Project, scene: usize) -> f32 {
-    let actors = project.scenes[scene].actors.iter();
-    actors
-        .flat_map(|a| a.speech.iter().map(|s| a.start + s.time + s.duration))
-        .fold(0.0, f32::max)
 }
 
 /// A coloured bar with a name, and a waveform (and whether it repeats).

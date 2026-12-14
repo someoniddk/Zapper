@@ -24,9 +24,10 @@ also needs `pw-record`, `parecord` or `arecord`.
 | `tray.rs` | Top bar and the tray of things to add |
 | `panel.rs`, `voice.rs` | Settings of the selection; voices |
 | `stage_ui.rs` | Stage: handles, movement arrows, camera frames |
-| `timeline.rs` | Scenes, voices, sounds |
+| `timeline.rs` | Scenes, objects, voices, sounds: moving, cropping, stretching |
+| `snap.rs` | Lining up objects while they are dragged |
 | `dialogs.rs` | Preview, open, export, settings, help |
-| `creator.rs`, `creator_stage.rs`, `library.rs` | Character creator; dragging its parts; My characters |
+| `creator.rs`, `creator_panels.rs`, `creator_stage.rs`, `library.rs` | Character creator; dragging its parts; My characters |
 | `edit.rs` | Changes to a scene, without any interface |
 
 ## Voices
@@ -36,6 +37,25 @@ and Nuance. `zapper-assets/src/online_voices.rs` lists them and
 `zapper-audio/src/online.rs` asks for them. No account or key is used. The words
 of a line are sent once, and the answer is kept in `speech`. If a page does not
 answer, `espeak-ng` speaks and the page is left alone for a minute.
+
+Amazon's voices (Polly) are free through NextUp's public demo (`fetch_nextup`): the
+demo hands back a short-lived signed address at Amazon and the sound is fetched from
+there. A user who adds their own AWS account gets Amazon's neural voices instead.
+
+Acapela Cloud, Vocalware and iSpeech, and Amazon Polly for a user who connects it, are
+asked through their documented interfaces, with the user's own account (Settings). The keys are in
+`voice-accounts.json` in the data folder, readable by the user only, and reach `curl`
+through its input so that they never show in the list of running programs. Do not add
+keys or sign-ins that belong to somebody else, such as the ones found in other
+programs. iSpeech's demo key is of no use: it adds an announcement to every line.
+
+Cepstral's demo page answers with links to sounds that do not exist, so its voices come
+from its own program: `swift`, in `/opt/swift/bin` or on the `PATH` with a `voices`
+folder next to its `bin`.
+
+Not used: VoiceForge (its terms give paid users downloads, but there is no interface for
+other programs), and the ways into TikTok and Streamlabs that need somebody else's
+account or a faked sender.
 
 These pages can change or close at any time. To see which voices still work:
 `cargo run -p zapper-audio --example voices -- readloud`.
@@ -48,6 +68,7 @@ These pages can change or close at any time. To see which voices still work:
   video can use them. A video also keeps its own copy of the characters in it,
   so deleting one from the library never breaks a video.
 - Lines spoken by original voices: `speech` in that folder.
+- Keys of voice accounts: `voice-accounts.json` in that folder.
 - Recorded and uploaded voices and sounds: `voices` and `sounds` in that folder.
 
 An imported movie keeps its own files in `imports/`. The saved project points

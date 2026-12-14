@@ -14,6 +14,7 @@ use zapper_render::{BackdropSpot, camera_matrix, StageObject, StageRenderer, Sta
 use crate::app::{fit_size, Selection, ZapperApp};
 use crate::edit::{self, End, Placement};
 use crate::icons::{self, Icon};
+use crate::snap::{self, Kind, Snapped, Targets};
 use crate::theme::{self, ACCENT, BG, MUTED, SELECT, TEAL_LIGHT};
 
 type Corners = [(f32, f32); 4];
@@ -38,6 +39,8 @@ pub(crate) struct StageDrag {
     grip: Grip,
     corners: Corners,
     from: (f32, f32),
+    targets: Targets,
+    snapped: Snapped,
 }
 
 /// The faded copy of a moving object.
@@ -597,7 +600,40 @@ impl ZapperApp {
         }
     }
 
+    /// Everything the selected object can snap to while it is moved.
+    fn snap_targets(&mut self, corners: &Corners) -> Targets {
+        let mut targets = Targets::default();
+        let (t, what) = (self.local_time(), self.selected.clone());
+        // A room has no edges worth lining up.
+        if what == Selection::Backdrop {
+            return targets;
+        }
+        if self.prefs.snap_camera {
+            let shot = edit::shots(&self.scene().camera)[0];
+            targets.add_screen(snap::around(&camera_corners(&shot, self.stage_size())));
+        }
+        if self.prefs.snap_objects {
+            let scene = self.scene();
+            let length = scene.duration;
+            let actors = scene.actors.iter().filter(|a| a.visible_at(t, length));
+            let props = scene.props.iter().filter(|p| p.visible_at(t, length));
+            let bubbles = scene.bubbles.iter().filter(|b| b.visible_at(t));
+            let mut others: Vec<Selection> = actors.map(|a| Selection::Actor(a.id.clone())).collect();
+            others.extend(props.map(|p| Selection::Prop(p.id.clone())));
+            others.extend(bubbles.map(|b| Selection::Bubble(b.id.clone())));
+            for other in others.into_iter().filter(|o| *o != what) {
+                if let Some(c) = self.corners(&other, t) {
+                    targets.add_box(snap::around(&c), Kind::Object);
+                }
+            }
+            let before = snap::around(corners);
+            targets.add_middle(before.center(), before, Kind::Before);
+        }
+        targets
+    }
+
     fn start_drag(&mut self, grip: Grip, end: End, corners: Corners, from: (f32, f32)) {
+        let targets = if grip == Grip::Move { self.snap_targets(&corners) } else { Targets::default() };
         self.stage_drag = Some(StageDrag {
             scene: self.scene().clone(),
             what: self.selected.clone(),
@@ -605,18 +641,31 @@ impl ZapperApp {
             grip,
             corners,
             from,
+            targets,
+            snapped: Snapped::default(),
         });
     }
 
     fn follow_drag(&mut self, ctx: &egui::Context) {
-        let Some(drag) = self.stage_drag.take() else {
+        let Some(mut drag) = self.stage_drag.take() else {
             return;
         };
-        let (pointer, down, shift) =
-            ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down(), i.modifiers.shift));
+        let (pointer, down, shift, free_hand) = ctx.input(|i| {
+            (i.pointer.latest_pos(), i.pointer.any_down(), i.modifiers.shift, i.modifiers.command)
+        });
         if let Some(pos) = pointer {
             let to = self.view.to_scene(pos);
-            let by = (to.0 - drag.from.0, to.1 - drag.from.1);
+            let mut by = (to.0 - drag.from.0, to.1 - drag.from.1);
+            if drag.grip == Grip::Move {
+                // Holding Ctrl moves freely.
+                drag.snapped = if free_hand {
+                    Snapped::default()
+                } else {
+                    let moving = snap::around(&drag.corners).translate(Vec2::new(by.0, by.1));
+                    drag.targets.snap(moving, snap::REACH / self.view.scale.max(0.01))
+                };
+                by = (by.0 + drag.snapped.by.x, by.1 + drag.snapped.by.y);
+            }
             let stage = self.stage_size();
             let mut scene = drag.scene.clone();
             // Backdrops remember how far they were moved instead of where they
@@ -723,6 +772,9 @@ impl ZapperApp {
                 }
             }
         }
+        if let Some(drag) = &self.stage_drag {
+            drag.snapped.paint(painter, |p| view.to_window((p.x, p.y)));
+        }
         let end = self.active_end();
         self.handles(ui, painter, &corners, end, false);
         if self.stage_drag.is_none() {
@@ -805,7 +857,11 @@ impl ZapperApp {
         let points = corners.map(|c| self.view.to_window(c));
         let bounds = Rect::from_points(&points);
         let moves = matches!(self.selected, Selection::Actor(_) | Selection::Prop(_));
-        let size = Vec2::new(if moves { 146.0 } else { 90.0 }, 30.0);
+        let size = Vec2::new(match self.selected {
+            Selection::Actor(_) => 182.0,
+            _ if moves => 154.0,
+            _ => 98.0,
+        }, 30.0);
         let area = self.stage_area.shrink(4.0);
         let mut min = egui::pos2(bounds.center().x - size.x * 0.5, bounds.top() - size.y - 30.0);
         if min.y < area.top() {
@@ -820,7 +876,16 @@ impl ZapperApp {
         // Takes the clicks that miss a button, so they do not reach the stage.
         ui.interact(rect, ui.id().with("floating"), Sense::click_and_drag());
         ui.painter().rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(24, 28, 42, 232));
-        ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 2.0))), |ui| {
+        let inside = UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.scope_builder(inside, |ui| {
+            // The grip of the original bar.
+            let (grip, _) = ui.allocate_exact_size(Vec2::new(5.0, 26.0), Sense::hover());
+            for i in 0..8 {
+                let at = grip.min + Vec2::new(1.0 + 3.0 * (i % 2) as f32, 7.0 + 4.0 * (i / 2) as f32);
+                ui.painter().circle_filled(at, 0.9, Color32::from_white_alpha(120));
+            }
             self.object_buttons(ui, 26.0);
         });
     }

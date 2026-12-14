@@ -502,7 +502,16 @@ impl ZapperApp {
         match item {
             TrayItem::Background(entry) => self.set_background(&entry),
             TrayItem::Character(character) => self.add_character(*character),
-            TrayItem::Prop(entry) => self.add_prop(&entry),
+            TrayItem::Prop(entry) => {
+                // Dropped on a character, it goes into their hand.
+                let on = at.map(|(x, y)| self.hit_test(x, y));
+                if let Some(Selection::Actor(id)) = on.filter(|_| crate::panel::holdable(&entry)) {
+                    self.hold(&id, Some(&entry.id));
+                    self.selected = Selection::Actor(id);
+                    return;
+                }
+                self.add_prop(&entry);
+            }
             TrayItem::Effect(entry) => self.add_effect(&entry),
             TrayItem::Sound(entry) => self.add_sound(&entry),
             TrayItem::OwnSound(path) => self.add_own_sound(&path),
@@ -579,8 +588,16 @@ impl ZapperApp {
             }
             // The classic ones last for the whole scene.
             Some(_) => (effect.start, effect.duration) = (0.0, 0.0),
-            None => {}
+            // Weather, fire and the like go on; a bang is seen once, to its end.
+            None if edit::carries_over(&entry.id) => effect.duration = 0.0,
+            None => {
+                // A plain colour or a short flicker has no end of its own.
+                let seconds = self.renderer.effect_seconds(&entry.id).unwrap_or(2.0);
+                let endless = seconds < 0.6 || entry.id.contains("_screen");
+                effect.duration = if endless { 0.0 } else { seconds.min(10.0) };
+            }
         }
+        let end = effect.start + effect.duration;
         let id = effect.id.clone();
         self.selected = Selection::Effect(id.clone());
         self.scene_mut().effects.push(effect);
@@ -594,6 +611,7 @@ impl ZapperApp {
             });
         }
         self.mark_dirty();
+        self.make_room(self.scene_index, end);
         self.set_status(match scripted {
             Some(s) => format!("Added {}. Press play to see it.", s.name()),
             None => format!("Added {}", entry.name),
@@ -626,7 +644,11 @@ impl ZapperApp {
         sound.start = self.local_time();
         self.set_status(format!("Added {}", sound.name));
         self.selected = Selection::Sound(sound.id.clone());
+        let end = self.belongs_to_scene(&sound).then_some(sound.start + sound.duration);
         self.scene_mut().sounds.push(sound);
+        if let Some(end) = end {
+            self.make_room(self.scene_index, end);
+        }
     }
 
     pub(crate) fn add_bubble(&mut self, kind: BubbleKind) {

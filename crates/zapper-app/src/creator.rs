@@ -6,23 +6,21 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, RichText, Sense, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{self, RichText, TextureHandle, TextureOptions};
 use zapper_assets::store::AssetStore;
 use zapper_core::{
-    new_id, role_label, ActionCue, Actor, Camera, Character, CharacterKind, ComponentDef, Figure,
+    new_id, ActionCue, Actor, Camera, Character, CharacterKind, ComponentDef, Figure,
     PartChoice, Project, Scene, SceneBackground, ThemeCatalog,
 };
 use zapper_render::Anatomy;
 
-use crate::app::{Mode, Selection, TrayTab, ZapperApp};
+use crate::app::ZapperApp;
 use crate::creator_stage::Grab;
 use crate::theme::{self, MUTED};
-use crate::thumbs::Source;
-use crate::tray::{Grid, Pick};
 
 /// The tab for the sizes of head and body.
 pub(crate) const FIGURE: &str = "figure";
-const DECORATION: &str = "facedecoration";
+pub(crate) const DECORATION: &str = "facedecoration";
 
 /// Parts in the order of the original creator.
 const ORDER: &[&str] = &[
@@ -35,19 +33,19 @@ const ORDER: &[&str] = &[
     "GoFeet",
     "faceshape",
     "hair",
-    "eye",
-    "eyebrow",
-    "nose",
-    "mustache",
     "beard",
     "mouth",
     "ear",
+    "mustache",
+    "eye",
+    "eyebrow",
+    "nose",
     "glasses",
     DECORATION,
 ];
 
 /// Parts a character can do without.
-const OPTIONAL: &[&str] = &[
+pub(crate) const OPTIONAL: &[&str] = &[
     "glasses",
     "mustache",
     "beard",
@@ -60,6 +58,9 @@ const OPTIONAL: &[&str] = &[
     "mouth",
     "nose",
 ];
+
+/// Older themes have a drawing with nothing on it under this number.
+pub(crate) const BLANK: &str = "000";
 
 /// `facedecoration_2` is a `facedecoration`.
 fn part_kind(key: &str) -> &str {
@@ -97,6 +98,10 @@ pub(crate) struct CreatorState {
     #[cfg(test)]
     pub frame: Option<egui::Rect>,
     pub thumbs: HashMap<String, TextureHandle>,
+    /// The small pad with buttons to move, resize and turn a part.
+    pub pad: bool,
+    /// Looking at what the character can do, as behind the original's PREVIEW.
+    pub trying: bool,
     undo: Vec<Character>,
     redo: Vec<Character>,
     /// The character after the last finished change.
@@ -124,6 +129,8 @@ impl CreatorState {
             #[cfg(test)]
             frame: None,
             thumbs: HashMap::new(),
+            pad: false,
+            trying: false,
             undo: Vec::new(),
             redo: Vec::new(),
             settled: Character::default(),
@@ -169,9 +176,10 @@ impl CreatorState {
         self.redo.clear();
         self.category = creator_categories(catalog)
             .into_iter()
-            .next()
+            .find(|c| c != FIGURE)
             .unwrap_or_default();
         self.piece.clear();
+        self.trying = false;
         self.grab = None;
         self.time = 0.0;
         self.preview = None;
@@ -235,7 +243,7 @@ impl CreatorState {
     }
 
     /// Change a colour, and those that follow it: eyelids have the skin's.
-    fn set_color(&mut self, catalog: &ThemeCatalog, role: &str, hex: &str) {
+    pub(crate) fn set_color(&mut self, catalog: &ThemeCatalog, role: &str, hex: &str) {
         if let Some(part) = self.character.parts.get_mut(&self.piece) {
             if self.category == DECORATION && role.starts_with("ccDec") {
                 part.colors.insert(role.to_string(), hex.to_string());
@@ -249,13 +257,13 @@ impl CreatorState {
         self.character.colors.insert(role.to_string(), hex.to_string());
     }
 
-    fn color(&self, role: &str) -> Option<&String> {
+    pub(crate) fn color(&self, role: &str) -> Option<&String> {
         let own = self.character.parts.get(&self.piece).filter(|_| self.category == DECORATION);
         let own = own.and_then(|p| p.colors.get(role));
         own.or_else(|| self.character.colors.get(role))
     }
 
-    fn randomize_colors(&mut self, catalog: &ThemeCatalog) {
+    pub(crate) fn randomize_colors(&mut self, catalog: &ThemeCatalog) {
         for c in catalog.colors.iter().filter(|c| !c.choices.is_empty()) {
             if c.parent_role.as_deref().is_none_or(str::is_empty) {
                 let i = self.pick(c.choices.len());
@@ -265,7 +273,7 @@ impl CreatorState {
     }
 
     /// Dress somebody up at random.
-    fn surprise(&mut self, catalog: &ThemeCatalog) {
+    pub(crate) fn surprise(&mut self, catalog: &ThemeCatalog) {
         self.randomize_colors(catalog);
         for category in creator_categories(catalog) {
             if matches!(category.as_str(), FIGURE | DECORATION) {
@@ -282,7 +290,7 @@ impl CreatorState {
         }
     }
 
-    fn set_bodyshape(&mut self, catalog: &ThemeCatalog, id: &str) {
+    pub(crate) fn set_bodyshape(&mut self, catalog: &ThemeCatalog, id: &str) {
         let Some(bs) = catalog.bodyshape(id) else {
             return;
         };
@@ -312,7 +320,7 @@ impl CreatorState {
 
     /// Wear a part. It goes where the one it replaces was. Decorations are
     /// added to those already there.
-    fn set_part(&mut self, catalog: &ThemeCatalog, category: &str, id: &str) {
+    pub(crate) fn set_part(&mut self, catalog: &ThemeCatalog, category: &str, id: &str) {
         if id.is_empty() {
             let gone = |k: &String| k == category || k.starts_with(&format!("{category}_"));
             self.character.parts.retain(|k, _| !gone(k));
@@ -355,6 +363,11 @@ impl CreatorState {
         all.find(|k| **k == self.piece).or(last).map(String::as_str)
     }
 
+    /// Where a part that was just put on is kept.
+    pub(crate) fn active_key(&self, category: &str) -> String {
+        if category == DECORATION { self.piece.clone() } else { category.to_string() }
+    }
+
     pub(crate) fn active_part(&mut self) -> Option<&mut PartChoice> {
         let key = self.active()?.to_string();
         self.character.parts.get_mut(&key)
@@ -370,13 +383,15 @@ impl CreatorState {
 }
 
 /// What can be chosen for one kind of part on this body.
-fn choices<'a>(
+pub(crate) fn choices<'a>(
     catalog: &'a ThemeCatalog,
     character: &Character,
     category: &str,
 ) -> Vec<&'a ComponentDef> {
     let mut defs = catalog.components_in(category);
     defs.retain(|d| d.shapes.is_empty() || d.shapes.contains(&character.bodyshape));
+    // An empty drawing, which is what "None" is for.
+    defs.retain(|d| d.id != BLANK || !OPTIONAL.contains(&category));
     defs.sort_by(|a, b| (a.display_order, &a.name).cmp(&(b.display_order, &b.name)));
     defs
 }
@@ -441,6 +456,7 @@ fn preview_project(
         },
         looped: true,
         phase: 0.0,
+        speed: 1.0,
     }];
     let mut scene = Scene {
         name: "Preview".into(),
@@ -534,56 +550,6 @@ impl ZapperApp {
         self.creator.last_preview_key = key;
     }
 
-    /// The current character wearing one of the available parts. Drawn in the
-    /// background; until then the previous picture of that part stays up.
-    fn creator_thumbnail(
-        &mut self,
-        ctx: &egui::Context,
-        catalog: &ThemeCatalog,
-        category: &str,
-        id: &str,
-    ) -> Option<TextureHandle> {
-        let slot = format!("{category}/{id}");
-        let last = self.creator.thumbs.get(&slot).cloned();
-        // Dragging a colour changes the character every frame. Wait for the
-        // final colour instead of drawing every one on the way.
-        if last.is_some() && ctx.input(|i| i.pointer.any_down()) {
-            return last;
-        }
-        let shape = catalog.bodyshape(&self.creator.character.bodyshape);
-        let action = shape.map_or_else(|| "stand".into(), |b| b.default_action.clone());
-        let camera = if is_clothing(category) {
-            // The body fills the picture, whatever the hat.
-            Camera { y: -38.0, zoom: 1.3, ..Default::default() }
-        } else {
-            self.face_camera(&action)
-        };
-        // Try it on, then put everything back.
-        let (worn, piece) = (self.creator.character.clone(), self.creator.piece.clone());
-        self.creator.set_part(catalog, category, id);
-        let mut ch = std::mem::replace(&mut self.creator.character, worn);
-        self.creator.piece = piece;
-        (ch.id, ch.name) = Default::default();
-        let look = serde_json::to_string(&ch).unwrap_or_default();
-        let store = &self.store;
-        let shared = &self.catalog;
-        let ready = self.thumbs.get(&format!("cc:{category}:{look}"), || {
-            let mut project = preview_project(&ch, &action, "", 1.15, 348.0);
-            project.scenes[0].camera = camera;
-            // Square, around the same middle.
-            project.width = project.height;
-            project.scenes[0].actors[0].x = project.width as f32 * 0.5;
-            Some(Source::Scene(Box::new(project), store.clone(), shared.clone()))
-        });
-        match ready {
-            Some(texture) => {
-                self.creator.thumbs.insert(slot, texture.clone());
-                Some(texture)
-            }
-            None => last,
-        }
-    }
-
     pub(crate) fn creator_ui(&mut self, ctx: &egui::Context) {
         let catalog = self.catalog.clone();
         self.creator.sync(&catalog);
@@ -595,88 +561,16 @@ impl ZapperApp {
             }
             ctx.request_repaint();
         }
-        self.creator_left(ctx, &catalog);
-        self.creator_right(ctx, &catalog);
-        self.creator_stage(ctx, &catalog);
+        self.creator_bar(ctx, &catalog);
+        self.creator_person(ctx, &catalog);
+        self.creator_chooser(ctx, &catalog);
         if !ctx.input(|i| i.pointer.any_down()) {
             self.creator.settle();
         }
     }
 
-    fn creator_left(&mut self, ctx: &egui::Context, catalog: &ThemeCatalog) {
-        egui::SidePanel::left("creator_parts")
-            .resizable(true)
-            .default_width(318.0)
-            .width_range(250.0..=440.0)
-            .frame(theme::panel_frame())
-            .show(ctx, |ui| {
-                let categories = creator_categories(catalog);
-                if categories.is_empty() || self.creator.character.kind == CharacterKind::Prebuilt {
-                    theme::muted(ui, "This character is ready-made. Its look cannot be changed.");
-                    return;
-                }
-                if !categories.contains(&self.creator.category) {
-                    self.creator.category = categories[0].clone();
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for cat in &categories {
-                        let on = *cat == self.creator.category;
-                        let text = RichText::new(category_label(cat)).size(12.0);
-                        if ui.selectable_label(on, text).clicked() {
-                            self.creator.category = cat.clone();
-                        }
-                    }
-                });
-                ui.separator();
-                let category = self.creator.category.clone();
-                if category == FIGURE {
-                    self.figure_ui(ui, catalog);
-                    return;
-                }
-                self.placement_ui(ui);
-                egui::ScrollArea::vertical()
-                    .id_salt(("cc_choices", &category))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.part_grid(ui, catalog, &category));
-            });
-    }
-
-    fn part_grid(&mut self, ui: &mut egui::Ui, catalog: &ThemeCatalog, category: &str) {
-        let current = self.creator.character.part_id(category).unwrap_or("").to_string();
-        let defs = choices(catalog, &self.creator.character, category);
-        let ui_ctx = &ui.ctx().clone();
-        let mut items: Vec<(&str, &str)> = defs.iter().map(|d| (d.id.as_str(), d.name.as_str())).collect();
-        if OPTIONAL.contains(&category) {
-            items.insert(0, ("", "None"));
-        }
-        if items.is_empty() {
-            theme::muted(ui, "Nothing to choose from here.");
-        }
-        let names: Vec<String> = items
-            .iter()
-            .map(|(id, name)| if name.trim().is_empty() { *id } else { *name }.to_string())
-            .collect();
-        let grid = Grid {
-            id: category,
-            columns: 3,
-            shape: 1.0,
-            labels: true,
-            current: (category != DECORATION)
-                .then(|| items.iter().position(|(id, _)| *id == current))
-                .flatten(),
-            plus: None,
-        };
-        let pick = self.picture_grid(ui, grid, &names, None, |app, i| {
-            let id = items[i].0;
-            app.creator_thumbnail(ui_ctx, catalog, category, id)
-        });
-        if let Some(Pick::Click(i)) = pick {
-            self.creator.set_part(catalog, category, items[i].0);
-        }
-    }
-
-    /// Where the open tab's part sits on the face.
-    fn placement_ui(&mut self, ui: &mut egui::Ui) {
+    /// The decorations that are worn, as there can be several.
+    pub(crate) fn worn_decorations(&mut self, ui: &mut egui::Ui) {
         let decorations: Vec<String> = self.creator.character.parts.keys()
             .filter(|k| k.starts_with(DECORATION))
             .cloned()
@@ -700,16 +594,17 @@ impl ZapperApp {
                 self.creator.character.parts.remove(&key);
             }
         }
-        if !self.creator.movable() {
-            return;
-        }
+    }
+
+    /// Exact numbers for where the open tab's part sits on the face.
+    pub(crate) fn placement_ui(&mut self, ui: &mut egui::Ui) {
         let pair = matches!(self.creator.category.as_str(), "eye" | "eyebrow" | "glasses");
         let Some(part) = self.creator.active_part() else {
             return;
         };
         let mut reset = false;
-        egui::CollapsingHeader::new(RichText::new("Move, resize and turn").size(12.5))
-            .default_open(true)
+        egui::CollapsingHeader::new(RichText::new("Exact values").size(12.5))
+            .default_open(false)
             .show(ui, |ui| {
                 egui::Grid::new("cc_place").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
                     let width = (ui.available_width() - 120.0).clamp(90.0, 220.0);
@@ -735,21 +630,17 @@ impl ZapperApp {
                         row("Apart", &mut part.offset, -40.0..=40.0, 0.5);
                     }
                 });
-                ui.horizontal(|ui| {
-                    reset = ui.small_button("Put it back").clicked();
-                    theme::muted(ui, "or drag it on the character");
-                });
+                reset = ui.small_button("Put it back").clicked();
             });
         if reset {
             let plain = PartChoice::default();
             (part.x, part.y, part.rotation, part.offset) = (plain.x, plain.y, plain.rotation, plain.offset);
             (part.scale_x, part.scale_y) = (plain.scale_x, plain.scale_y);
         }
-        ui.separator();
     }
 
     /// Sizes of head and body, with the original's four ready-made ones.
-    fn figure_ui(&mut self, ui: &mut egui::Ui, catalog: &ThemeCatalog) {
+    pub(crate) fn figure_ui(&mut self, ui: &mut egui::Ui, catalog: &ThemeCatalog) {
         theme::section(ui, "Proportions");
         let presets = figure_presets(catalog.cc_theme.as_deref().unwrap_or(""));
         let figure = &mut self.creator.character.figure;
@@ -789,210 +680,6 @@ impl ZapperApp {
             });
         }
     }
-
-    fn creator_right(&mut self, ctx: &egui::Context, catalog: &ThemeCatalog) {
-        egui::SidePanel::right("creator_style")
-            .resizable(true)
-            .default_width(292.0)
-            .width_range(250.0..=420.0)
-            .frame(theme::panel_frame())
-            .show(ctx, |ui| {
-                ui.label(RichText::new("CHARACTER").size(12.0).color(MUTED).strong());
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.creator.character.name)
-                            .desired_width(ui.available_width()),
-                    );
-                });
-
-                ui.add_space(6.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 32.0],
-                        theme::accent_button("SAVE CHARACTER"),
-                    )
-                    .on_hover_text("Keeps it in My characters, for every video")
-                    .clicked()
-                    && self.save_creation(false)
-                {
-                    // Straight to where it went.
-                    self.mode = Mode::Maker;
-                    self.selected = Selection::None;
-                    self.tray = TrayTab::Characters;
-                    self.tray_group[TrayTab::Characters as usize] = 0;
-                    self.search.clear();
-                }
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        theme::teal_button("SAVE AND ADD TO VIDEO"),
-                    )
-                    .clicked()
-                {
-                    self.save_creation(true);
-                }
-                let known = self.library.get(&self.creator.character.id).is_some();
-                ui.horizontal_wrapped(|ui| {
-                    if known && ui.button("Save as new").clicked() {
-                        self.creator.character.id = new_id("char");
-                        self.save_creation(false);
-                    }
-                    if ui.button("Surprise me").clicked() {
-                        self.creator.surprise(catalog);
-                    }
-                    if ui.button("Random colors").clicked() {
-                        self.creator.randomize_colors(catalog);
-                    }
-                    if ui.button("Reset").clicked() {
-                        // Undo brings everything back, so the id stays too.
-                        let old = &self.creator.character;
-                        let shape = catalog.bodyshape(&old.bodyshape);
-                        let shape = shape.or(catalog.bodyshapes.first());
-                        if let Some(bs) = shape {
-                            let (id, name) = (old.id.clone(), old.name.clone());
-                            self.creator.character = Character::from_bodyshape(catalog, bs, id, name);
-                        }
-                    }
-                });
-
-                ui.separator();
-                theme::section(ui, "Pose & expression");
-                ui.horizontal(|ui| {
-                    let actions: Vec<(String, String)> = if self.creator.character.kind
-                        == CharacterKind::Modular
-                    {
-                        catalog
-                            .actions_for(Some(&self.creator.character.bodyshape))
-                            .into_iter()
-                            .map(|a| (a.id, a.name))
-                            .collect()
-                    } else {
-                        self.creator
-                            .character
-                            .prebuilt_id
-                            .as_deref()
-                            .and_then(|id| catalog.prebuilt(id))
-                            .map(|p| {
-                                p.actions
-                                    .iter()
-                                    .map(|a| (a.id.clone(), a.name.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let current = actions
-                        .iter()
-                        .find(|(id, _)| *id == self.creator.action)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| self.creator.action.clone());
-                    egui::ComboBox::from_id_salt("cc_action")
-                        .selected_text(truncate(&current, 18))
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            for (id, name) in &actions {
-                                if ui
-                                    .selectable_label(self.creator.action == *id, name)
-                                    .clicked()
-                                {
-                                    self.creator.action = id.clone();
-                                    self.creator.time = 0.0;
-                                }
-                            }
-                        });
-                });
-                if !catalog.facials.is_empty() {
-                    ui.horizontal(|ui| {
-                        let current = if self.creator.facial.is_empty() {
-                            "Action default".to_string()
-                        } else {
-                            catalog
-                                .facial(&self.creator.facial)
-                                .map(|f| f.name.clone())
-                                .unwrap_or_else(|| self.creator.facial.clone())
-                        };
-                        egui::ComboBox::from_id_salt("cc_facial")
-                            .selected_text(truncate(&current, 18))
-                            .width(180.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.creator.facial.is_empty(),
-                                        "Action default",
-                                    )
-                                    .clicked()
-                                {
-                                    self.creator.facial.clear();
-                                }
-                                let facials: Vec<(String, String)> = catalog
-                                    .facials
-                                    .iter()
-                                    .map(|f| (f.id.clone(), f.name.clone()))
-                                    .collect();
-                                for (id, name) in facials {
-                                    if ui
-                                        .selectable_label(self.creator.facial == id, name)
-                                        .clicked()
-                                    {
-                                        self.creator.facial = id;
-                                        }
-                                }
-                            });
-                        ui.checkbox(&mut self.creator.animating, "Play");
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.creator.animating, "Play action");
-                    });
-                }
-
-                ui.separator();
-                theme::section(ui, "Colors");
-                let roles = color_roles(&self.creator.character, catalog, &self.creator.category);
-                egui::ScrollArea::vertical().id_salt("cc_colors").show(ui, |ui| {
-                    for role in &roles {
-                        self.color_row(ui, catalog, role);
-                    }
-                    if roles.is_empty() {
-                        theme::muted(ui, "This character's colors come from its original artwork.");
-                    }
-                });
-            });
-    }
-
-    fn color_row(&mut self, ui: &mut egui::Ui, catalog: &ThemeCatalog, role: &str) {
-        let chosen = self.creator.color(role).cloned();
-        let mut c = chosen.as_deref().map_or(theme::BACKDROP, |h| theme::color32(h, Color32::GRAY));
-        ui.horizontal(|ui| {
-            if ui.color_edit_button_srgba(&mut c).changed() {
-                self.creator.set_color(catalog, role, &theme::hex(c));
-            }
-            ui.label(RichText::new(role_label(role)).size(12.0));
-            if chosen.is_none() {
-                ui.label(RichText::new("as drawn").size(11.0).color(MUTED));
-            }
-        });
-        let choices = catalog.color(role).map(|c| c.choices.as_slice()).unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-            for hex in choices.iter().take(24) {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
-                ui.painter().rect_filled(rect, 3.0, theme::color32(hex, Color32::GRAY));
-                if chosen.as_ref() == Some(hex) {
-                    ui.painter().rect_stroke(
-                        rect,
-                        3.0,
-                        egui::Stroke::new(1.5_f32, theme::SELECT),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-                if resp.clicked() {
-                    self.creator.set_color(catalog, role, hex);
-                }
-            }
-        });
-        ui.add_space(3.0);
-    }
 }
 
 /// Head and body sizes the original offered, by kind of character.
@@ -1014,7 +701,7 @@ fn figure_presets(cc_theme: &str) -> [Figure; 4] {
 }
 
 /// Colours of a character, those of the open tab first.
-fn color_roles(character: &Character, catalog: &ThemeCatalog, category: &str) -> Vec<String> {
+pub(crate) fn color_roles(character: &Character, catalog: &ThemeCatalog, category: &str) -> Vec<String> {
     let mut out: Vec<&zapper_core::ColorChoice> = catalog.colors.iter().collect();
     if character.kind != CharacterKind::Modular {
         return Vec::new();
@@ -1024,14 +711,4 @@ fn color_roles(character: &Character, catalog: &ThemeCatalog, category: &str) ->
     out.retain(|c| c.component == "bodyshape" || c.component == category || worn(&c.component));
     out.sort_by_key(|c| (c.component != category, c.component != "bodyshape"));
     out.into_iter().map(|c| c.role.clone()).collect()
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
 }

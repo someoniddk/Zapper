@@ -7,6 +7,7 @@
 mod app;
 mod browser;
 mod creator;
+mod creator_panels;
 mod creator_stage;
 mod dialogs;
 mod edit;
@@ -17,6 +18,7 @@ mod movie_import;
 mod panel;
 mod playback;
 mod prefs;
+mod snap;
 mod stage_ui;
 mod theme;
 mod thumbs;

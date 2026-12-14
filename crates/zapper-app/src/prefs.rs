@@ -14,6 +14,9 @@ pub struct Prefs {
     pub live_backdrops: bool,
     /// Lines may be sent to the websites that speak the original voices.
     pub original_voices: bool,
+    /// Objects snap to each other and to the screen while they are dragged.
+    pub snap_objects: bool,
+    pub snap_camera: bool,
     /// Interface size multiplier.
     pub ui_scale: f32,
     pub muted: bool,
@@ -27,6 +30,8 @@ impl Default for Prefs {
             stage_brightness: 1.0,
             live_backdrops: true,
             original_voices: true,
+            snap_objects: true,
+            snap_camera: true,
             ui_scale: 1.0,
             muted: false,
             import_dir: None,

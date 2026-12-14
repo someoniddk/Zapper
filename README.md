@@ -32,11 +32,17 @@ the eyes.
 - The classic layout: tray on the left, stage in the middle, timeline below
 - Scenes, movement paths, enter and exit slides, camera shots, effects and speech bubbles
 - Backgrounds that move while you edit, with furniture you can drag around
+- Objects that snap into line with each other and with the screen, with guides
+- A timeline where every bar can be moved, made longer or cropped. Nothing plays
+  slower or faster because of it, and scenes grow to fit their sounds and effects
+- A speed for each animation, if you want one
+- Props a character can hold in their hand
 - Actions you can try on the stage by pointing at them
 - Characters that look into the camera with one click
 - Export to MP4
 
 **Character creator**
+- The classic layout: round category buttons and a grid with the parts themselves
 - Drag, resize and turn eyes, hair, mouths, glasses or the whole head
 - Colors, body shapes, extras, undo and "Surprise me"
 - Saved characters can be used in every video
@@ -44,7 +50,10 @@ the eyes.
 **Voices**
 - Text to speech, microphone recording and audio files
 - Mouths that follow the loudness of the voice
-- Some of the original voices, such as Joey, Salli, Ivy, Eric and Brian
+- Many of the original voices for free, such as Joey, Salli, Ivy, Kendra, Kimberly,
+  Justin, Eric and Brian (Amazon's voices come through NextUp's public demo)
+- More of them with your own account at Acapela Cloud, Vocalware, Amazon Polly or
+  iSpeech, or with Cepstral's voices installed on your computer
 
 **Old videos**
 - Opens classic movie ZIP files, with their characters, scenes, sounds and speech
@@ -117,6 +126,12 @@ zapper-cli export movie.zip movie.mp4 --height 1080
   makes the voice the first time it is spoken, and the sound is then kept on your
   computer. If the site does not answer, `espeak-ng` speaks instead. You can switch
   online voices off in the settings. Everything else works offline.
+- **Your own voice accounts are optional.** You can connect them in the settings.
+  Zapper keeps the key in a private file on your computer, never in a project, and
+  does not keep a password. The company may charge you for what you use.
+- **Cepstral's website no longer gives out sounds.** Zapper uses Cepstral's own
+  program for Linux instead, if you have it. Sharing videos with those voices
+  needs a licence from Cepstral.
 - **Not every old voice is back.** The ones that are gone use `espeak-ng`.
 - **It is still being worked on.** Save often, and expect a few rough edges.
 

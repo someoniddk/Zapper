@@ -1103,6 +1103,8 @@ fn layer_blend(mode: swf::BlendMode) -> LayerBlend {
 struct Importer {
     /// Read an action of a character, keeping places for body parts.
     rig: bool,
+    /// Read clothes, keeping the place of the hand.
+    part: bool,
     /// Symbols that stand for a body part, with the kind of part.
     slots: HashMap<u16, (String, String)>,
     symbols: HashMap<u16, Symbol>,
@@ -1526,6 +1528,11 @@ impl Importer {
                 out.push(DrawOp::marker(Mark::LayerEnd));
             }
             return;
+        }
+        // Where a hand holds something. The drawing there is kept.
+        if self.part && p.name.as_deref() == Some("theProp") {
+            let hand = Slot { kind: "theProp".into(), ..Default::default() };
+            out.push(DrawOp { matrix: ts, alpha, ..DrawOp::marker(Mark::Slot(Arc::new(hand))) });
         }
         let still = matches!(
             self.symbols.get(&p.character_id),
@@ -2030,6 +2037,7 @@ fn import(id: &str, data: &[u8], purpose: Purpose) -> anyhow::Result<Clip> {
     let slots = if rig { body_slots(&tags) } else { HashMap::new() };
     let mut importer = Importer {
         rig,
+        part: purpose == Purpose::Part,
         slots,
         symbols: HashMap::new(),
         fonts: HashMap::new(),

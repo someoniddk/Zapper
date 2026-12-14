@@ -59,6 +59,8 @@ pub struct Performance<'a> {
     pub faces: BTreeMap<String, String>,
     pub look_at_camera: bool,
     pub speaking: bool,
+    /// A prop in their hand.
+    pub held: Option<&'a str>,
 }
 
 /// The first of these files that can be read. Some files of the classic store
@@ -116,7 +118,7 @@ pub fn load_character_assets(
     }
 
     // What the action is done with: a sword, a microphone.
-    let held = action.and_then(|a| a.props.first());
+    let held = doing.held.or_else(|| Some(action?.props.first()?.as_str()));
     let held = held.and_then(|id| store.resolve_theme_asset(&catalog.id, AssetKind::Prop, id));
     if let Some(clip) = held.and_then(|p| cache.load_animated(&p).ok()) {
         out.body.insert("GoProp".into(), clip);

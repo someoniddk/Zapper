@@ -59,6 +59,11 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
                 .unwrap_or(0.0)
         };
 
+        // A sound that was split or cropped plays only a part of its file.
+        let cut = |name: &str| s.child_text(name).and_then(|v| v.trim().parse::<f32>().ok());
+        let trim = cut("trimStart").map_or(0.0, |f| (f - 1.0).max(0.0) / FPS);
+        let cropped = trim > 0.0 || cut("trimEnd").is_some_and(|f| f > 1.0);
+
         if s.attr("tts") == Some("1") {
             let Some(data) = s.child("ttsdata") else {
                 warnings.push(format!("TTS sound {id} has no ttsdata"));
@@ -108,6 +113,8 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
                         // and is imported as a scene bubble.
                         show_bubble: false,
                         volume: 1.0,
+                        trim,
+                        whole: cropped.then_some(0.0),
                     });
                     spoken = true;
                 }
@@ -126,6 +133,8 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
                     estimate: false,
                     show_bubble: false,
                     volume: 1.0,
+                    trim,
+                    whole: cropped.then_some(0.0),
                 });
             }
         } else {
@@ -141,6 +150,7 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
                 fade_out: fade("fadeout"),
                 file: None,
                 looped: false,
+                trim,
             });
         }
     }

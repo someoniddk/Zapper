@@ -8,10 +8,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, RichText, Vec2};
-use zapper_assets::online_voices::{online_voice, OnlineVoice, ONLINE_VOICES};
+use zapper_assets::online_voices::{online_voice, OnlineVoice, Service, ONLINE_VOICES};
 use zapper_assets::store::AssetStore;
 use zapper_audio::{online, AudioMixer};
-use zapper_core::{new_id, SpeechCue};
+use zapper_core::{new_id, SoundClip, SpeechCue};
 
 use crate::app::{Selection, ZapperApp};
 use crate::browser::FileBrowser;
@@ -148,6 +148,7 @@ pub struct VoiceUi {
     waiting: Option<Waiting>,
     recording: Option<Recording>,
     picking: Option<PickFor>,
+    accounts: Accounts,
     browser: FileBrowser,
     pub show_library: bool,
     /// Files and lengths of each library folder.
@@ -161,6 +162,7 @@ impl Default for VoiceUi {
             waiting: None,
             recording: None,
             picking: None,
+            accounts: Accounts::default(),
             browser: FileBrowser::new(AUDIO_TYPES),
             show_library: false,
             files: HashMap::new(),
@@ -386,6 +388,26 @@ impl Audition {
         self.play(key, ctx, cue.volume, move |m| match &cue.audio_file {
             Some(file) => m.decode(Path::new(file)),
             None => m.synthesize(&cue),
+        }
+        .map(|whole| {
+            let mut part = zapper_audio::Pcm::default();
+            let length = if cue.estimate { 0.0 } else { cue.duration };
+            part.mix(&whole, 0.0, cue.trim, 1.0, 0.0, 0.0, length, false);
+            Arc::new(part)
+        }));
+    }
+
+    /// A timeline sound, cropped and faded, from some way into it.
+    pub fn play_clip(&mut self, key: &str, path: PathBuf, clip: &SoundClip, from: f32, ctx: &egui::Context) {
+        let clip = clip.clone();
+        self.play(key, ctx, clip.volume, move |m| {
+            let whole = m.decode(&path)?;
+            let mut part = zapper_audio::Pcm::default();
+            let (fade_in, fade_out) = (clip.fade_in, clip.fade_out);
+            part.mix(&whole, 0.0, clip.trim, 1.0, fade_in, fade_out, clip.duration, clip.looped);
+            let skip = (from.max(0.0) * zapper_audio::SAMPLE_RATE as f32) as usize * 2;
+            part.samples.drain(..skip.min(part.samples.len()));
+            Ok(Arc::new(part))
         });
     }
 }
@@ -589,7 +611,7 @@ impl ZapperApp {
             Some(i) if i < actor.speech.len() => actor.speech[i] = line.cue,
             _ => actor.speech.push(line.cue),
         }
-        crate::edit::fit_speech(self.scene_mut());
+        self.make_room(self.scene_index, crate::edit::speech_end(self.scene()));
         self.mark_dirty();
     }
 
@@ -691,8 +713,9 @@ impl ZapperApp {
         if line.cue.audio_file.is_none() {
             // As long as it takes to say, so it is never rushed or cut off.
             line.cue.estimate = true;
+            (line.cue.trim, line.cue.whole) = (0.0, None);
             let original = online_voice(&line.cue.voice);
-            if original.is_some_and(|v| online::allowed() && !online::is_kept(v, &line.cue.text)) {
+            if original.is_some_and(|v| (online::allowed() || v.service.is_local()) && online::has_voice(v) && !online::is_kept(v, &line.cue.text)) {
                 let (tx, result) = mpsc::channel();
                 let cue = line.cue.clone();
                 std::thread::spawn(move || tx.send(measure(&cue)));
@@ -864,6 +887,11 @@ fn voice_choice(ui: &mut egui::Ui, cue: &mut SpeechCue) {
     });
 }
 
+/// Voices that can be spoken here, and the one that is chosen.
+fn offered(chosen: &'static OnlineVoice) -> impl Iterator<Item = &'static OnlineVoice> {
+    ONLINE_VOICES.iter().filter(move |v| online::has_voice(v) || v.id() == chosen.id())
+}
+
 /// Language and name of a voice from the classic studio.
 fn original_choice(ui: &mut egui::Ui, voice: &'static OnlineVoice, id: &mut String) {
     let language = voice.language_name();
@@ -874,7 +902,7 @@ fn original_choice(ui: &mut egui::Ui, voice: &'static OnlineVoice, id: &mut Stri
             .height(300.0)
             .show_ui(ui, |ui| {
                 let mut names: Vec<&str> = Vec::new();
-                for v in ONLINE_VOICES {
+                for v in offered(voice) {
                     let name = v.language_name();
                     if !names.contains(&name) {
                         names.push(name);
@@ -891,7 +919,7 @@ fn original_choice(ui: &mut egui::Ui, voice: &'static OnlineVoice, id: &mut Stri
             .show_ui(ui, |ui| {
                 for (gender, title) in [("F", "Female"), ("M", "Male")] {
                     let mut any = false;
-                    for v in ONLINE_VOICES {
+                    for v in offered(voice) {
                         if v.gender != gender || v.language_name() != language {
                             continue;
                         }
@@ -911,7 +939,17 @@ fn original_choice(ui: &mut egui::Ui, voice: &'static OnlineVoice, id: &mut Stri
     let site = voice.service.name();
     theme::muted(
         ui,
-        if online::allowed() {
+        if voice.service.is_local() && online::has_voice(voice) {
+            "Spoken by Cepstral on this computer. Nothing is sent.".into()
+        } else if voice.service.is_local() {
+            "This voice of Cepstral is not installed, so espeak-ng speaks instead.".into()
+        } else if !online::usable(voice.service) {
+            format!("{site} needs your own account (see Settings). Until then espeak-ng speaks instead.")
+        } else if voice.service == Service::Polly && !online::signed_in(Service::Polly) && online::allowed() {
+            "One of Amazon's voices through NextUp's free demo: your words are sent there. \
+             Offline, espeak-ng speaks instead."
+                .into()
+        } else if online::allowed() {
             format!("Spoken by {site}: your words are sent there. Offline, espeak-ng speaks instead.")
         } else {
             "Original voices are switched off in the settings, so espeak-ng speaks instead.".into()
@@ -1001,5 +1039,137 @@ mod tests {
         assert_eq!(split_voice("en-us+f2"), ("en-us", "f2"));
         assert_eq!(variant("f2"), (1, "Female 1"));
         assert_eq!(variant(""), (0, "Standard"));
+    }
+}
+
+/// How to connect a service: its name, what to type in (and whether that is a
+/// secret), and where to get it.
+type Connection = (Service, &'static str, &'static [(&'static str, bool)], &'static str);
+const CONNECTIONS: [Connection; 4] = [
+    (Service::Acapela, "Acapela Cloud", &[("E-mail", false), ("Password", true)], "https://www.acapela-cloud.com/"),
+    (
+        Service::Vocalware,
+        "Vocalware (Oddcast)",
+        &[("Account ID", false), ("API ID", false), ("Secret phrase", true)],
+        "https://www.vocalware.com/",
+    ),
+    (
+        Service::Polly,
+        "Amazon Polly (Ivona)",
+        &[("Access key ID", false), ("Secret access key", true)],
+        "https://aws.amazon.com/polly/",
+    ),
+    (Service::ISpeech, "iSpeech", &[("API key", true)], "https://www.ispeech.org/developers"),
+];
+
+/// What is typed into the settings for voices that need an account.
+#[derive(Default)]
+pub(crate) struct Accounts {
+    typed: HashMap<Service, Vec<String>>,
+    signing_in: Option<mpsc::Receiver<Result<(), String>>>,
+    note: Option<(Service, String)>,
+}
+
+impl ZapperApp {
+    /// The part of the settings for the user's own voice accounts.
+    pub(crate) fn voice_accounts(&mut self, ui: &mut egui::Ui) {
+        if let Some(answer) = self.voice.accounts.signing_in.as_ref().map(|r| r.try_recv()) {
+            let done = match answer {
+                Ok(Ok(())) => Some(None),
+                Ok(Err(e)) => Some(Some(e)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Some("Signing in failed.".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(problem) = done {
+                self.voice.accounts.signing_in = None;
+                self.voice.accounts.note = problem.map(|e| (Service::Acapela, e));
+                self.soundtrack.remix();
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let count = |service| ONLINE_VOICES.iter().filter(|v| v.service == service).count();
+        theme::muted(ui, "More original voices, with your own account at the company. The key stays on this computer.");
+        for (service, title, fields, website) in CONNECTIONS {
+            let form = &mut self.voice.accounts;
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong());
+                theme::muted(ui, format!("{} voices", count(service)));
+                ui.hyperlink_to("Website", website);
+            });
+            if service == Service::Polly && !online::signed_in(service) {
+                theme::muted(
+                    ui,
+                    "These voices already work for free through NextUp's demo. An account is optional, \
+                     for Amazon's own neural voices.",
+                );
+            }
+            let mut result = None;
+            if online::signed_in(service) {
+                ui.horizontal(|ui| {
+                    ui.label("Connected");
+                    if ui.button("Disconnect").clicked() {
+                        result = Some(online::set_key(service, None));
+                    }
+                });
+            } else {
+                let typed = form.typed.entry(service).or_insert_with(|| vec![String::new(); fields.len()]);
+                let width = (ui.available_width() - 16.0) / fields.len() as f32 - 6.0;
+                ui.horizontal(|ui| {
+                    for ((hint, secret), text) in fields.iter().zip(typed.iter_mut()) {
+                        ui.add(egui::TextEdit::singleline(text).hint_text(*hint).password(*secret).desired_width(width));
+                    }
+                });
+                let ready = typed.iter().all(|t| !t.trim().is_empty());
+                if service == Service::Acapela && form.signing_in.is_some() {
+                    ui.spinner();
+                } else if ui.add_enabled(ready, egui::Button::new("Connect")).clicked() {
+                    let parts = std::mem::take(typed);
+                    form.typed.remove(&service);
+                    form.note = None;
+                    if service == Service::Acapela {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            tx.send(online::sign_in_to_acapela(&parts[0], &parts[1]).map_err(|e| format!("{e:#}")))
+                        });
+                        form.signing_in = Some(rx);
+                    } else {
+                        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                        result = Some(online::set_key(service, Some(&parts)));
+                    }
+                }
+            }
+            if let Some(result) = result {
+                form.note = result.err().map(|e| (service, format!("{e:#}")));
+                self.soundtrack.remix();
+            }
+            let note = self.voice.accounts.note.as_ref().filter(|n| n.0 == service);
+            if let Some((_, text)) = note {
+                ui.label(RichText::new(text).color(DANGER).size(12.0));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cepstral").strong());
+            let installed = ONLINE_VOICES.iter().filter(|v| v.service == Service::Cepstral && online::has_voice(v)).count();
+            theme::muted(ui, if installed > 0 { format!("{installed} voices installed") } else { "not installed".into() });
+            ui.hyperlink_to("Website", "https://www.cepstral.com/en/personal/linux");
+        });
+        theme::muted(
+            ui,
+            "Its website no longer gives out sounds, so Zapper uses Cepstral's own program for Linux, \
+             also offline. Voices installed in /opt/swift show up by themselves. Sharing videos with them \
+             needs Cepstral's licence for that.",
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("VoiceForge").strong());
+            ui.hyperlink_to("Website", "https://www.voiceforge.com/plans.html");
+        });
+        theme::muted(
+            ui,
+            "Other programs cannot use it. With a plan that has downloads, save a line there and add it \
+             to a character with UPLOAD FILE.",
+        );
     }
 }

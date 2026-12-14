@@ -285,6 +285,8 @@ impl ZapperApp {
                             ("Delete", "Remove the selected object"),
                             ("Esc", "Deselect, back to the tray"),
                             ("Ctrl+wheel", "Zoom the stage"),
+                            ("Ctrl + drag", "Move an object without snapping"),
+                            ("Shift + scene end", "Make a scene shorter than what is in it"),
                             ("Shift + corner", "Resize freely"),
                             ("Shift + turn", "Turn in steps of 15°"),
                         ] {
@@ -320,6 +322,9 @@ impl ZapperApp {
         egui::Window::new("Settings")
             .open(&mut open)
             .default_width(420.0)
+            .default_height(620.0)
+            .vscroll(true)
+            .max_height(ctx.screen_rect().height() - 110.0)
             .show(ctx, |ui| {
                 theme::section(ui, "Eye comfort");
                 let mut changed = ui
@@ -353,6 +358,7 @@ impl ZapperApp {
                     ui,
                     "Sends the words of such lines to the voice's website the first time. When it cannot be reached, or with this switched off, espeak-ng speaks instead.",
                 );
+                egui::CollapsingHeader::new("Your own voice accounts").show(ui, |ui| self.voice_accounts(ui));
                 theme::section(ui, "Editing");
                 changed |= ui
                     .checkbox(&mut self.prefs.live_backdrops, "Animate backgrounds while editing")

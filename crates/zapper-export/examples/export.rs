@@ -55,6 +55,7 @@ fn main() {
         estimate: false,
         show_bubble: true,
         volume: 1.0,
+        ..Default::default()
     });
     scene.actors.push(actor);
     scene.bubbles.push(Bubble {

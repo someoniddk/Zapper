@@ -48,6 +48,11 @@ impl Waves {
         }
     }
 
+    /// A waveform that was asked for before.
+    pub fn ready(&self, key: &str) -> Wave {
+        self.ready.get(key).cloned().flatten()
+    }
+
     /// The waveform if it is ready. `source` is only called on first use.
     pub fn get(&mut self, key: &str, source: impl FnOnce() -> Option<WaveSource>) -> Wave {
         while let Ok((key, wave)) = self.done.try_recv() {

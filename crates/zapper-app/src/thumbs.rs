@@ -32,6 +32,8 @@ pub enum Source {
     /// Vector art such as a prop or effect.
     Clip(PathBuf),
     Character(Box<Pose>, AssetStore, Arc<ThemeCatalog>),
+    /// One part of a character's design, without the character.
+    Part(Box<Character>, String, AssetStore, Arc<ThemeCatalog>),
     /// The opening frame of a project, lit and held still.
     Scene(Box<Project>, AssetStore, Arc<ThemeCatalog>),
     /// What a project looks like at some moment.
@@ -280,6 +282,9 @@ fn render(source: Source, kept: &mut Renderer) -> Option<ColorImage> {
                 ..scene
             }];
             renderer.render_project(&project, 0.0, width, height)
+        }
+        Source::Part(character, category, store, catalog) => {
+            renderer(kept, store, catalog).part_picture(&character, &category, WIDTH)?
         }
         Source::Scene(project, store, catalog) => {
             let view = StageView {

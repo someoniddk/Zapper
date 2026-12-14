@@ -485,7 +485,7 @@ impl StageRenderer {
                 Item::Prop(prop) => {
                     if let Some(clip) = self.prop_clip(&prop.asset_id) {
                         let idle = if prop.attached { self.idle } else { 0.0 };
-                        let f = object_frame(&clip, local_t - prop.start + idle);
+                        let f = object_frame(&clip, (local_t - prop.start) * zapper_core::playing_speed(prop.speed) + idle);
                         let (px, py, psx, psy, prot, pflip) =
                             prop.transform_at(local_t, scene.duration);
                         let (cx, cy) = self.prop_center(&prop.asset_id, &clip);
@@ -603,7 +603,7 @@ impl StageRenderer {
             return;
         }
 
-        let cached = self.character_assets(character, &pose, actor.look_at_camera);
+        let cached = self.character_assets(character, &pose, actor.look_at_camera, actor.held.as_deref());
         let palette = Palette::for_character(&self.catalog, character);
         let m = actor_place(actor, cached.ground, local_t, scene_duration);
         let drawn = self.drawn_pose(actor, &pose, local_t);
@@ -626,7 +626,7 @@ impl StageRenderer {
         }
         let t = (t - actor.start).max(0.0);
         let pose = zapper_core::evaluate_actor(actor, &self.catalog, character, t);
-        let cached = self.character_assets(character, &pose, actor.look_at_camera);
+        let cached = self.character_assets(character, &pose, actor.look_at_camera, actor.held.as_deref());
         let place = actor_place(actor, cached.ground, t, t.max(0.0001));
         let drawn = self.drawn_pose(actor, &pose, t);
         let assets = &cached.assets;
@@ -638,12 +638,25 @@ impl StageRenderer {
         })
     }
 
+    /// One part of a character's design on its own, on nothing.
+    pub fn part_picture(&mut self, character: &Character, category: &str, side: u32) -> Option<Pixmap> {
+        let mut actor = zapper_core::Actor::new(character, 0);
+        if let Some(shape) = self.catalog.bodyshape(&character.bodyshape) {
+            actor.cues[0].action_id = shape.default_action.clone();
+        }
+        let pose = zapper_core::evaluate_actor(&actor, &self.catalog, character, 0.0);
+        let cached = self.character_assets(character, &pose, false, None);
+        let palette = Palette::for_character(&self.catalog, character);
+        let drawn = self.drawn_pose(&actor, &pose, 0.0);
+        cached.assets.part_picture(category, &palette, &drawn, side)
+    }
+
     /// How loud a character's voice is right now, from 0 to 100.
     fn loudness(&self, actor: &zapper_core::Actor, local_t: f32) -> f32 {
         let Some(speech) = actor.speech_at(local_t) else {
             return 0.0;
         };
-        let age = (local_t - speech.time).max(0.0);
+        let age = (local_t - speech.time).max(0.0) + speech.trim.max(0.0);
         match self.voices.get(&speech.voice_key()) {
             Some(levels) => levels.get((age * VOICE_RATE) as usize).copied().unwrap_or(0.0),
             None => babble(age, speech.duration),
@@ -801,7 +814,7 @@ impl StageRenderer {
                     let clip = self.load_clip(&path)?;
                     (art_bounds(&clip)?, prebuilt_ground(&clip))
                 } else {
-                    let cached = self.character_assets(character, &pose, false);
+                    let cached = self.character_assets(character, &pose, false, None);
                     (character_bounds(&cached.assets, &Pose::default())?, cached.ground)
                 };
                 let ground = match actor.anchor {
@@ -889,6 +902,7 @@ impl StageRenderer {
         character: &Character,
         pose: &zapper_core::ActorPose,
         look_at_camera: bool,
+        held: Option<&str>,
     ) -> CachedCharacter {
         let shape = Some(character.bodyshape.as_str());
         let doing = Performance {
@@ -901,6 +915,7 @@ impl StageRenderer {
             ),
             look_at_camera,
             speaking: pose.speaking,
+            held,
         };
         // Everything that decides which files are used and how they are placed.
         // Colours are applied while drawing.
@@ -965,6 +980,13 @@ impl StageRenderer {
             .store
             .resolve_theme_asset(&self.catalog.id, AssetKind::Prop, file)?;
         self.load_clip(&path)
+    }
+
+    /// How long an effect takes to be seen once.
+    pub fn effect_seconds(&mut self, asset_id: &str) -> Option<f32> {
+        let clip = self.effect_clip(asset_id)?;
+        let frames = clip.stop_frame.map_or(clip.frames.len(), |f| f as usize + 1);
+        Some(frames.min(clip.frames.len()) as f32 / 24.0)
     }
 
     fn effect_clip(&mut self, asset_id: &str) -> Option<Arc<Clip>> {

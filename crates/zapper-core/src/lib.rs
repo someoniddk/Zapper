@@ -1170,6 +1170,9 @@ pub struct Actor {
     /// Look straight into the camera, as if talking to the viewer.
     #[serde(default, skip_serializing_if = "is_false")]
     pub look_at_camera: bool,
+    /// Id of a prop they have in their hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1198,12 +1201,14 @@ impl Actor {
                 facial_id: None,
                 looped: true,
                 phase: 0.0,
+                speed: 1.0,
             }],
             speech: Vec::new(),
             hidden: false,
             anchor: ActorAnchor::Feet,
             motion: None,
             look_at_camera: false,
+            held: None,
         }
     }
 
@@ -1280,10 +1285,37 @@ pub struct ActionCue {
     /// loop does not restart at every scene.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub phase: f32,
+    /// How fast the action plays; 1 is as drawn.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+}
+
+impl ActionCue {
+    /// Seconds of the action that have played at a moment of the actor's time.
+    pub fn played(&self, local_t: f32) -> f32 {
+        self.phase.max(0.0) + (local_t - self.time).max(0.0) * playing_speed(self.speed)
+    }
+}
+
+/// Slower or faster than this looks like a fault, not like an animation.
+pub const SPEEDS: std::ops::RangeInclusive<f32> = 0.25..=4.0;
+
+/// The speed an animation is shown at. The stored one may be outside the
+/// limits, so making a scene longer and shorter again gives back the old speed.
+pub fn playing_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(*SPEEDS.start(), *SPEEDS.end())
+    } else {
+        1.0
+    }
 }
 
 fn is_zero(v: &f32) -> bool {
     *v == 0.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1306,6 +1338,13 @@ pub struct SpeechCue {
     /// Loudness; 1 is as recorded.
     #[serde(default = "default_one")]
     pub volume: f32,
+    /// Seconds cut off the beginning.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trim: f32,
+    /// Set once a line is cropped: the length it was spoken to fit before
+    /// that, or 0 for its natural length. Cropping never changes the pace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<f32>,
 }
 
 /// How far mouths open for each voice, by [`SpeechCue::voice_key`]: a value
@@ -1315,13 +1354,30 @@ pub type VoiceLevels = std::collections::HashMap<String, Vec<f32>>;
 pub const VOICE_RATE: f32 = 24.0;
 
 impl SpeechCue {
+    /// The length the whole line is spoken to fit; 0 if it takes its time.
+    pub fn fitted(&self) -> f32 {
+        self.whole.unwrap_or(self.duration)
+    }
+
+    /// Cut `front` seconds off the beginning and keep `length` seconds.
+    pub fn crop(&mut self, front: f32, length: f32) {
+        self.whole = Some(self.whole.unwrap_or(if self.estimate { 0.0 } else { self.duration }));
+        self.estimate = false;
+        self.trim = (self.trim + front).max(0.0);
+        self.duration = length;
+    }
+
     /// The same for every line that sounds the same.
     pub fn voice_key(&self) -> String {
         match &self.audio_file {
             Some(file) => format!("file:{file}"),
             None => format!(
                 "say:{}:{}:{}:{}:{}",
-                self.voice, self.pitch, self.speed, self.duration, self.text
+                self.voice,
+                self.pitch,
+                self.speed,
+                self.fitted(),
+                self.text
             ),
         }
     }
@@ -1340,6 +1396,8 @@ impl Default for SpeechCue {
             estimate: true,
             show_bubble: true,
             volume: 1.0,
+            trim: 0.0,
+            whole: None,
         }
     }
 }
@@ -1369,6 +1427,9 @@ pub struct PropObject {
     /// Came with the scene's background, and leaves with it.
     #[serde(default)]
     pub attached: bool,
+    /// How fast its animation plays; 1 is as drawn.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub speed: f32,
 }
 
 impl PropObject {
@@ -1391,6 +1452,7 @@ impl PropObject {
             colors: BTreeMap::new(),
             motion: None,
             attached: false,
+            speed: 1.0,
         }
     }
 
@@ -1401,7 +1463,8 @@ impl PropObject {
         scene_duration: f32,
     ) -> (f32, f32, f32, f32, f32, bool) {
         let end = if self.duration > 0.0 {
-            self.duration
+            // Unlike a character's, the movement counts from the scene's start.
+            self.start + self.duration
         } else {
             scene_duration.max(0.0001)
         };
@@ -1454,6 +1517,9 @@ pub struct SoundClip {
     pub file: Option<String>,
     #[serde(default)]
     pub looped: bool,
+    /// Seconds cut off the beginning.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trim: f32,
 }
 
 impl SoundClip {
@@ -1469,6 +1535,7 @@ impl SoundClip {
             fade_out: 0.0,
             file: None,
             looped: false,
+            trim: 0.0,
         }
     }
 }
@@ -1673,8 +1740,9 @@ pub fn evaluate_actor(actor: &Actor, catalog: &ThemeCatalog, character: &Charact
         facial_id: None,
         looped: true,
         phase: 0.0,
+        speed: 1.0,
     });
-    let action_time = (local_t - cue.time).max(0.0) + cue.phase.max(0.0);
+    let action_time = cue.played(local_t);
     let def = catalog.action_for(
         if character.kind == CharacterKind::Modular {
             Some(character.bodyshape.as_str())

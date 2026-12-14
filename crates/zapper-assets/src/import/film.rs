@@ -298,6 +298,7 @@ fn actor_from_xml(
             facial_id: None,
             looped: true,
             phase: 0.0,
+            speed: 1.0,
         }],
         speech: Vec::new(),
         hidden: false,
@@ -306,6 +307,11 @@ fn actor_from_xml(
         anchor: zapper_core::ActorAnchor::Origin,
         motion: None,
         look_at_camera: node.attr("faceCamera") == Some("true"),
+        held: node
+            .child("prop")
+            .and_then(|p| p.child_text("file"))
+            .filter(|file| !file.is_empty())
+            .map(str::to_string),
     };
 
     if let Some(head) = node.child("head").and_then(|h| h.child_text("file")) {
@@ -463,6 +469,7 @@ fn prop_from_xml(node: &XmlNode, window: MotionWindow, offset: (f32, f32)) -> Pr
         colors: BTreeMap::new(),
         motion: None,
         attached: node.attr("attached") == Some("Y"),
+        speed: 1.0,
     };
     for c in node.children_named("color") {
         if let (Some(role), Some(hex)) = (c.attr("r"), legacy_color(c.text_trim())) {

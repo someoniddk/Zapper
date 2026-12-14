@@ -2,7 +2,7 @@
 
 use zapper_core::{
     new_id, ActionCue, Actor, Bubble, BubbleKind, Camera, CameraKey, EffectObject, MotionPath,
-    MotionPoint, Project, PropObject, Scene, SoundClip, ThemeCatalog,
+    MotionPoint, Project, PropObject, Scene, ScriptedEffect, SoundClip, ThemeCatalog,
 };
 
 use crate::app::Selection;
@@ -255,7 +255,8 @@ pub fn motion<'a>(scene: &'a Scene, what: &Selection) -> Option<&'a MotionPath> 
     }
 }
 
-/// Give the object a one-second slide towards the roomier side of the stage.
+/// Give the object a slide towards the roomier side of the stage. Like in the
+/// classic editor it lasts as long as the scene.
 pub fn add_movement(scene: &mut Scene, what: &Selection, stage_width: f32) {
     let length = scene.duration;
     let base = match what {
@@ -266,7 +267,7 @@ pub fn add_movement(scene: &mut Scene, what: &Selection, stage_width: f32) {
     let (Some(base), Some(motion)) = (base, motion_mut(scene, what)) else {
         return;
     };
-    let mut to = base.key(length.min(1.0).max(FRAME));
+    let mut to = base.key((length - FRAME).max(FRAME));
     to.x += if base.x > stage_width * 0.5 { -130.0 } else { 130.0 };
     *motion = Some(MotionPath::new(vec![base.key(0.0), to]));
 }
@@ -563,10 +564,10 @@ pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Sc
         (a.start, a.duration) = (0.0, 0.0);
         if let Some(cue) = actor.cue_at(local) {
             let mut cue = cue.clone();
-            cue.phase += (local - cue.time).max(0.0);
+            cue.phase = cue.played(local);
             cue.time = 0.0;
             if let Some(rest) = resting_action(project, catalog, actor, &cue) {
-                (cue.action_id, cue.phase) = (rest, 0.0);
+                (cue.action_id, cue.phase, cue.speed) = (rest, 0.0, 1.0);
             }
             a.cues = vec![cue];
         }
@@ -603,7 +604,7 @@ pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Sc
 }
 
 /// Walking ends with the scene: the next one starts standing.
-fn resting_action(
+pub fn resting_action(
     project: &Project,
     catalog: &ThemeCatalog,
     actor: &Actor,
@@ -626,7 +627,7 @@ fn resting_action(
 
 /// Effects the classic editor kept when a scene was continued. The others are
 /// one-off moments such as an explosion.
-fn carries_over(asset_id: &str) -> bool {
+pub fn carries_over(asset_id: &str) -> bool {
     const KEPT: &[&str] = &[
         "ncc_ninja_fx04", "ncc_ninja_fx03", "ncc_ninja_fx01", "ncc_fx", "ncc_sci", "ncc_jp",
         "circle_fade", "black_bar", "earthquake", "upsideDown", "bumpyride", "hovering",
@@ -638,16 +639,288 @@ fn carries_over(asset_id: &str) -> bool {
     KEPT.iter().any(|k| name.starts_with(k))
 }
 
-/// Make a scene long enough for everything said in it.
-pub fn fit_speech(scene: &mut Scene) {
-    let last = scene
-        .actors
-        .iter()
-        .flat_map(|a| a.speech.iter().map(move |s| a.start + s.time + s.duration))
-        .fold(0.0, f32::max);
-    if last > scene.duration {
-        scene.duration = (last / SNAP).ceil() * SNAP;
+/// How far from the end of the scene something may stop and still belong to it.
+const NEAR_END: f32 = 2.5 * FRAME;
+
+/// Change the length of a scene. Nothing in it plays slower or faster: what
+/// lasted until the end still does, what happens at the end (walking off, fading
+/// out) still happens there, and everything else keeps its time. `rest` names
+/// the action somebody stands still with after walking.
+pub fn resize(
+    scene: &mut Scene,
+    length: f32,
+    stage: (f32, f32),
+    rest: impl Fn(&Actor, &ActionCue) -> Option<String>,
+) {
+    let old = scene.duration;
+    let length = length.max(SHORTEST_SCENE);
+    let by = length - old;
+    scene.duration = length;
+    // Things with a time of their own that stopped with the scene.
+    let last = |start: f32, duration: &mut f32| {
+        if *duration > 0.0 && (start + *duration - old).abs() < NEAR_END {
+            *duration = (length - start).max(FRAME);
+        }
+    };
+    for a in &mut scene.actors {
+        last(a.start, &mut a.duration);
+        let Some(path) = &mut a.motion else { continue };
+        let arrives = path.keys.last().map_or(0.0, |k| k.t);
+        if (a.start + arrives - old).abs() >= NEAR_END || move_exit(path, by, stage) {
+            continue;
+        }
+        // There earlier than the scene ends: no walking on the spot.
+        if by > 0.0 {
+            let standing = a.cue_at(arrives).and_then(|c| Some(ActionCue { action_id: rest(a, c)?, ..c.clone() }));
+            if let Some(cue) = standing {
+                a.cues.push(ActionCue { time: arrives, phase: 0.0, speed: 1.0, ..cue });
+            }
+        }
     }
+    for p in &mut scene.props {
+        last(p.start, &mut p.duration);
+        if let Some(path) = &mut p.motion {
+            if path.keys.last().is_some_and(|k| (k.t - old).abs() < NEAR_END) {
+                move_exit(path, by, stage);
+            }
+        }
+    }
+    for b in &mut scene.bubbles {
+        last(b.start, &mut b.duration);
+    }
+    for e in &mut scene.effects {
+        if leaves_with_scene(e, old) {
+            e.start = (e.start + by).max(0.0);
+        } else if carries_over(&e.asset_id) || e.scripted().is_some() {
+            last(e.start, &mut e.duration);
+        }
+    }
+}
+
+fn leaves_with_scene(e: &EffectObject, length: f32) -> bool {
+    e.scripted() == Some(ScriptedEffect::FadeOut)
+        && e.duration > 0.0
+        && (e.start + e.duration - length).abs() < NEAR_END
+}
+
+/// The key where an object sets off to leave the stage at the end of its path.
+fn exit_of(path: &MotionPath, stage: (f32, f32)) -> Option<usize> {
+    let keys = &path.keys;
+    let gone = keys.last()?;
+    let outside = gone.x < -20.0 || gone.x > stage.0 + 20.0 || gone.y < 0.0 || gone.y > stage.1 + 80.0;
+    let still = |a: &MotionPoint, b: &MotionPoint| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5;
+    let from = keys.windows(2).rposition(|k| still(&k[0], &k[1])).map_or(0, |i| i + 1);
+    let waits = from > 0 || keys[0].t > 0.01;
+    (outside && waits && from + 1 < keys.len()).then_some(from)
+}
+
+/// Let an object leave earlier or later, as fast as before.
+fn move_exit(path: &mut MotionPath, by: f32, stage: (f32, f32)) -> bool {
+    let Some(from) = exit_of(path, stage) else { return false };
+    let before = if from > 0 { path.keys[from - 1].t } else { 0.0 };
+    let by = by.max(before - path.keys[from].t);
+    path.keys[from..].iter_mut().for_each(|k| k.t += by);
+    true
+}
+
+/// When everything in a scene is over, or 0 if nothing in it has an end: lines,
+/// effects, movements, texts, camera shots, and the sounds that count. What
+/// simply lasts as long as the scene does not need it to be any longer, and
+/// what already goes on after `within` seconds is left out.
+pub fn content_end(
+    scene: &Scene,
+    stage: (f32, f32),
+    within: f32,
+    counts: impl Fn(&SoundClip) -> bool,
+) -> f32 {
+    let length = scene.duration;
+    let mut ends: Vec<f32> = Vec::new();
+    let timed = |start: f32, duration: f32| match duration {
+        d if d <= 0.0 => 0.0,
+        d if (start + d - length).abs() < NEAR_END => start,
+        d => start + d,
+    };
+    let path = |path: &Option<MotionPath>, start: f32| {
+        let Some((path, last)) = path.as_ref().and_then(|p| Some((p, p.keys.last()?.t))) else {
+            return 0.0;
+        };
+        let at_end = (start + last - length).abs() < NEAR_END;
+        match exit_of(path, stage).filter(|_| at_end) {
+            Some(0) => start + last - path.keys[0].t,
+            Some(from) => start + last - (path.keys[from].t - path.keys[from - 1].t),
+            None => start + last,
+        }
+    };
+    for a in &scene.actors {
+        ends.push(timed(a.start, a.duration));
+        ends.push(path(&a.motion, a.start));
+        ends.extend(a.speech.iter().map(|s| a.start + s.time + s.duration));
+        ends.extend(a.cues.iter().filter(|c| c.time > 0.0).map(|c| a.start + c.time));
+    }
+    for p in &scene.props {
+        ends.push(timed(p.start, p.duration));
+        ends.push(path(&p.motion, 0.0));
+    }
+    ends.extend(scene.bubbles.iter().map(|b| timed(b.start, b.duration)));
+    for e in &scene.effects {
+        ends.push(if leaves_with_scene(e, length) {
+            e.duration
+        } else if carries_over(&e.asset_id) || e.scripted().is_some() {
+            timed(e.start, e.duration)
+        } else if e.duration > 0.0 {
+            e.start + e.duration
+        } else {
+            e.start
+        });
+    }
+    ends.extend(scene.camera.keys.iter().skip(1).map(|k| k.time));
+    ends.extend(scene.sounds.iter().filter(|s| counts(s)).map(|s| s.start + s.duration));
+    let end = ends.into_iter().filter(|e| *e <= within + 0.001).fold(0.0, f32::max);
+    (end / SNAP - 0.01).ceil().max(0.0) * SNAP
+}
+
+/// When the last line of a scene ends, or 0 if nobody speaks.
+pub fn speech_end(scene: &Scene) -> f32 {
+    let lines = scene.actors.iter().flat_map(|a| a.speech.iter().map(|s| a.start + s.time + s.duration));
+    (lines.fold(0.0, f32::max) / SNAP - 0.01).ceil().max(0.0) * SNAP
+}
+
+/// Whether anything in a scene plays slower or faster than it was drawn.
+pub fn has_speeds(scene: &Scene) -> bool {
+    let other = |speed: f32| (speed - 1.0).abs() > 0.005;
+    scene.actors.iter().flat_map(|a| &a.cues).any(|c| other(c.speed)) || scene.props.iter().any(|p| other(p.speed))
+}
+
+pub fn normal_speeds(scene: &mut Scene) {
+    scene.actors.iter_mut().flat_map(|a| &mut a.cues).for_each(|c| c.speed = 1.0);
+    scene.props.iter_mut().for_each(|p| p.speed = 1.0);
+}
+
+/// Which edge of a bar on the timeline is dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+}
+
+/// Drag one edge of an object's time to `at` seconds of the scene. It is there
+/// for more or less of the scene; what it does keeps its speed.
+pub fn drag_edge(scene: &mut Scene, what: &Selection, edge: Edge, at: f32) {
+    const SHORTEST: f32 = 3.0 * FRAME;
+    let length = scene.duration;
+    let times = |start: f32, duration: f32| {
+        let end = if duration > 0.0 { start + duration } else { length.max(start + SHORTEST) };
+        let (from, to) = match edge {
+            Edge::Left => (at.clamp(0.0, (end - SHORTEST).max(0.0)), end),
+            Edge::Right => (start, at.max(start + SHORTEST)),
+        };
+        // Back at the end of the scene it lasts until the end again.
+        let open = duration <= 0.0 && edge == Edge::Left || (to - length).abs() < FRAME * 0.5;
+        (from, if open { 0.0 } else { to - from }, from - start)
+    };
+    match what {
+        Selection::Actor(id) => {
+            let Some(a) = scene.actor_mut(id) else { return };
+            let (start, duration, cut) = times(a.start, a.duration);
+            let before = a.start;
+            crop_path(&mut a.motion, cut);
+            crop_cues(&mut a.cues, cut);
+            (a.start, a.duration) = (start, duration);
+            for line in &mut a.speech {
+                line.time = (line.time + before - start).max(0.0);
+            }
+        }
+        // The movement of a prop counts from the start of the scene.
+        Selection::Prop(id) => {
+            let Some(p) = scene.props.iter_mut().find(|p| p.id == *id) else { return };
+            (p.start, p.duration, _) = times(p.start, p.duration);
+        }
+        Selection::Bubble(id) => {
+            let Some(b) = scene.bubbles.iter_mut().find(|b| b.id == *id) else { return };
+            (b.start, b.duration, ..) = times(b.start, b.duration);
+        }
+        Selection::Effect(id) => {
+            let Some(e) = scene.effects.iter_mut().find(|e| e.id == *id) else { return };
+            (e.start, e.duration, ..) = times(e.start, e.duration);
+        }
+        _ => {}
+    }
+}
+
+/// Leave out the first seconds of a movement.
+fn crop_path(path: &mut Option<MotionPath>, cut: f32) {
+    let Some(motion) = path else { return };
+    if cut > 0.0 {
+        if let Some(mut first) = motion.sample(cut) {
+            first.t = cut;
+            motion.keys.retain(|k| k.t > cut + 0.001);
+            motion.keys.insert(0, first);
+        }
+        if motion.keys.len() < 2 {
+            let mut last = motion.keys[0];
+            last.t += FRAME;
+            motion.keys.push(last);
+        }
+    }
+    motion.keys.iter_mut().for_each(|k| k.t -= cut);
+}
+
+/// Leave out the first seconds of what a character does.
+fn crop_cues(cues: &mut Vec<ActionCue>, cut: f32) {
+    cues.sort_by(|a, b| a.time.total_cmp(&b.time));
+    // The last one before the cut is what goes on after it.
+    let first = cues.iter().rposition(|c| c.time <= cut + 0.0001).unwrap_or(0);
+    cues.drain(..first);
+    for (i, cue) in cues.iter_mut().enumerate() {
+        if i == 0 && cue.time <= cut {
+            (cue.phase, cue.time) = (cue.played(cut), 0.0);
+        } else if i > 0 || cue.time > 0.0 {
+            cue.time -= cut;
+        }
+    }
+}
+
+/// Drag one edge of a sound to `at` seconds of its scene. The sound itself
+/// stays where it is; less or more of it is heard. `whole` is the length of its
+/// file, if that is known.
+pub fn crop_sound(s: &mut SoundClip, edge: Edge, at: f32, whole: Option<f32>) {
+    const SHORTEST: f32 = 6.0 * FRAME;
+    match edge {
+        Edge::Left => {
+            let first = if s.looped { 0.0 } else { (s.start - s.trim).max(0.0) };
+            let start = at.clamp(first, (s.start + s.duration - SHORTEST).max(first));
+            let cut = start - s.start;
+            s.trim = (s.trim + cut).max(0.0);
+            if let Some(whole) = whole.filter(|w| *w > 0.0) {
+                s.trim %= whole;
+            }
+            (s.start, s.duration) = (start, s.duration - cut);
+        }
+        Edge::Right => {
+            s.duration = (at - s.start).max(SHORTEST);
+            // Pulled past its end, a sound starts over.
+            if whole.is_some_and(|w| s.duration > w - s.trim + 3.0 * FRAME) {
+                s.looped = true;
+            }
+        }
+    }
+}
+
+/// Cut a sound in two at a moment of its scene.
+pub fn split_sound(scene: &mut Scene, n: usize, at: f32) -> Option<String> {
+    let s = scene.sounds.get_mut(n)?;
+    let first = at - s.start;
+    if first < 3.0 * FRAME || s.duration - first < 3.0 * FRAME || s.looped {
+        return None;
+    }
+    let mut rest = s.clone();
+    rest.id = new_id("sound");
+    (rest.start, rest.trim, rest.duration) = (at, s.trim + first, s.duration - first);
+    rest.fade_in = 0.0;
+    (s.duration, s.fade_out) = (first, 0.0);
+    let id = rest.id.clone();
+    scene.sounds.push(rest);
+    Some(id)
 }
 
 /// The part of the scene a camera shot shows: centre, width and height.
@@ -824,16 +1097,152 @@ mod tests {
         assert_eq!((find_sound(&p, &id), p.scenes[0].sounds[0].start), (Some((0, 0)), 0.0));
     }
 
+    const STAGE: (f32, f32) = (550.0, 310.0);
+
     #[test]
-    fn a_scene_grows_to_fit_a_long_line() {
+    fn a_longer_scene_keeps_its_speed() {
         let mut s = scene();
-        s.actors[0].speech.push(SpeechCue {
-            time: 1.0,
-            duration: 5.0,
-            ..Default::default()
+        let who = Selection::Actor("a".into());
+        add_movement(&mut s, &who, 550.0);
+        s.actors[0].speech.push(SpeechCue { time: 1.0, ..Default::default() });
+        s.camera.keys = vec![CameraKey::default(), CameraKey { time: 2.0, ..Default::default() }];
+        s.bubbles.push(Bubble { start: 1.0, duration: 3.0, ..Default::default() });
+        let before = s.clone();
+        for length in [8.0, 100.0, 3.0] {
+            let mut s = before.clone();
+            resize(&mut s, length, STAGE, |_, _| Some("rest".into()));
+            for t in [0.5, 1.0, 2.0, 2.9] {
+                let place = |s: &Scene| s.actors[0].transform_at(t, s.duration);
+                assert_eq!(place(&s), place(&before), "{length} {t}");
+                let played = |s: &Scene| s.actors[0].cue_at(t).unwrap().played(t);
+                assert_eq!(played(&s), played(&before));
+            }
+            assert_eq!((s.camera.keys[1].time, s.actors[0].speech[0].time), (2.0, 1.0));
+            assert_eq!(s.bubbles[0].duration, length - 1.0, "texts stay until the end");
+            let resting = s.actors[0].cue_at(length).unwrap().action_id == "rest";
+            assert_eq!(resting, length > 4.0, "no walking on the spot");
+        }
+    }
+
+    #[test]
+    fn leaving_and_fading_out_stay_at_the_end() {
+        let mut s = scene();
+        let who = Selection::Actor("a".into());
+        slide_in(&mut s, &who, Side::Left, STAGE);
+        slide_out(&mut s, &who, Side::Right, STAGE);
+        s.effects.push(EffectObject {
+            asset_id: ScriptedEffect::FadeOut.id().into(),
+            start: 3.0,
+            duration: 1.0,
+            ..effect()
         });
-        fit_speech(&mut s);
-        assert!(s.duration >= 6.0 && s.duration < 6.2);
+        let times = |s: &Scene| s.actors[0].motion.as_ref().unwrap().keys.iter().map(|k| k.t).collect::<Vec<_>>();
+        assert_eq!(content_end(&s, STAGE, 4.0, |_| true), 1.0);
+        resize(&mut s, 6.0, STAGE, |_, _| None);
+        assert_eq!(times(&s), [0.0, 0.5, 5.5, 6.0]);
+        assert_eq!((s.effects[0].start, s.effects[0].duration), (5.0, 1.0));
+        resize(&mut s, 1.0, STAGE, |_, _| None);
+        assert_eq!(times(&s), [0.0, 0.5, 0.5, 1.0]);
+        assert_eq!((s.effects[0].start, s.effects[0].duration), (0.0, 1.0));
+    }
+
+    fn effect() -> EffectObject {
+        EffectObject {
+            id: "e".into(),
+            asset_id: "common.explosion".into(),
+            name: String::new(),
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            layer: 0,
+            start: 0.0,
+            duration: 0.0,
+            hidden: false,
+            inside_camera: false,
+        }
+    }
+
+    #[test]
+    fn a_scene_knows_how_long_it_has_to_be() {
+        let mut s = scene();
+        assert_eq!(content_end(&s, STAGE, 4.0, |_| true), 0.0);
+        s.effects.push(EffectObject { start: 1.0, duration: 1.5, ..effect() });
+        assert_eq!(content_end(&s, STAGE, 4.0, |_| true), 2.5);
+        s.sounds.push(SoundClip::new("bang.mp3", "Bang", 3.0));
+        assert_eq!(content_end(&s, STAGE, 4.0, |_| true), 3.0);
+        assert_eq!(content_end(&s, STAGE, 4.0, |_| false), 2.5, "music does not count");
+        s.sounds[0].start = 2.0;
+        assert_eq!(content_end(&s, STAGE, 4.0, |_| true), 2.5, "is cut off already");
+        assert_eq!(content_end(&s, STAGE, f32::INFINITY, |_| true), 5.0);
+        s.actors[0].speech.push(SpeechCue { time: 1.0, duration: 5.0, ..Default::default() });
+        assert_eq!(speech_end(&s), 6.0);
+    }
+
+    #[test]
+    fn cropping_the_front_keeps_the_rest_in_its_place() {
+        let mut s = scene();
+        let who = Selection::Actor("a".into());
+        add_movement(&mut s, &who, 550.0);
+        let wave = ActionCue { time: 2.0, action_id: "wave".into(), ..s.actors[0].cues[0].clone() };
+        s.actors[0].cues.push(wave);
+        s.actors[0].speech.push(SpeechCue { time: 1.5, ..Default::default() });
+        let before = s.clone();
+        let at = |s: &Scene, t: f32| {
+            let a = &s.actors[0];
+            let cue = a.cue_at(t - a.start).unwrap();
+            (a.transform_at(t - a.start, s.duration).0, cue.action_id.clone(), cue.played(t - a.start))
+        };
+        drag_edge(&mut s, &who, Edge::Left, 1.0);
+        assert_eq!((s.actors[0].start, s.actors[0].speech[0].time), (1.0, 0.5));
+        for t in [1.0, 1.5, 2.5, 3.5] {
+            let (old, new) = (at(&before, t), at(&s, t));
+            assert!((old.0 - new.0).abs() < 0.01 && old.1 == new.1 && (old.2 - new.2).abs() < 0.01, "{t}");
+        }
+        drag_edge(&mut s, &who, Edge::Right, 2.0);
+        assert_eq!(s.actors[0].duration, 1.0);
+        assert_eq!(at(&s, 1.5).1, "stand");
+    }
+
+    #[test]
+    fn a_longer_bar_keeps_its_speed() {
+        let mut s = scene();
+        let who = Selection::Actor("a".into());
+        s.actors[0].duration = 2.0;
+        drag_edge(&mut s, &who, Edge::Right, 3.0);
+        assert_eq!((s.actors[0].duration, s.actors[0].cues[0].speed), (3.0, 1.0));
+        drag_edge(&mut s, &who, Edge::Right, 4.0);
+        assert_eq!(s.actors[0].duration, 0.0, "until the scene ends");
+    }
+
+    #[test]
+    fn speeds_can_be_put_back() {
+        let mut s = scene();
+        assert!(!has_speeds(&s));
+        s.actors[0].cues[0].speed = 2.5;
+        assert!(has_speeds(&s));
+        normal_speeds(&mut s);
+        assert_eq!(s.actors[0].cues[0].speed, 1.0);
+    }
+
+    #[test]
+    fn sounds_can_be_cropped_and_split() {
+        let mut s = scene();
+        s.sounds.push(SoundClip::new("a.mp3", "A", 3.0));
+        crop_sound(&mut s.sounds[0], Edge::Left, 1.0, Some(3.0));
+        let times = |c: &SoundClip| (c.start, c.trim, c.duration);
+        assert_eq!(times(&s.sounds[0]), (1.0, 1.0, 2.0));
+        crop_sound(&mut s.sounds[0], Edge::Left, 0.0, Some(3.0));
+        assert_eq!(times(&s.sounds[0]), (0.0, 0.0, 3.0), "nothing is lost");
+        assert!(split_sound(&mut s, 0, 1.0).is_some());
+        assert_eq!(times(&s.sounds[0]), (0.0, 0.0, 1.0));
+        assert_eq!(times(&s.sounds[1]), (1.0, 1.0, 2.0));
+        assert!(split_sound(&mut s, 0, 0.0).is_none());
+        crop_sound(&mut s.sounds[1], Edge::Right, 2.5, Some(3.0));
+        assert!(!s.sounds[1].looped);
+        crop_sound(&mut s.sounds[1], Edge::Right, 9.0, Some(3.0));
+        assert!(s.sounds[1].looped);
     }
 
     #[test]

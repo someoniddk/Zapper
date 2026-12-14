@@ -1,89 +1,14 @@
-//! Resolve modular character definitions into loaded clips.
+//! Loading the files behind a modular character.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use zapper_assets::store::AssetStore;
-use zapper_assets::swf_import::{Clip, ClipCache, Mat};
-use zapper_core::{Character, ComponentDef, ThemeCatalog};
+use zapper_assets::swf_import::{Clip, ClipCache};
+use zapper_core::{AssetKind, Character, ThemeCatalog};
 
-use crate::character::CharacterAssets;
-
-fn translate(x: f32, y: f32) -> Mat {
-    Mat {
-        tx: x,
-        ty: y,
-        ..Mat::IDENTITY
-    }
-}
-
-fn scale(x: f32, y: f32) -> Mat {
-    Mat {
-        a: x,
-        d: y,
-        ..Mat::IDENTITY
-    }
-}
-
-fn rotate(deg: f32) -> Mat {
-    let r = deg.to_radians();
-    let (s, c) = r.sin_cos();
-    Mat {
-        a: c,
-        b: s,
-        c: -s,
-        d: c,
-        tx: 0.0,
-        ty: 0.0,
-    }
-}
-
-fn component<'a>(
-    catalog: &'a ThemeCatalog,
-    category: &str,
-    id: &str,
-) -> Option<&'a ComponentDef> {
-    catalog.component(category, id)
-}
-
-fn state_file<'a>(def: &'a ComponentDef, wanted: &[&str]) -> Option<&'a str> {
-    for want in wanted {
-        if let Some(s) = def.states.iter().find(|s| s.id == *want) {
-            return Some(&s.file);
-        }
-    }
-    def.states
-        .iter()
-        .find(|s| s.id == "default")
-        .or_else(|| def.states.first())
-        .map(|s| s.file.as_str())
-}
-
-fn load_part(
-    store: &AssetStore,
-    catalog: &ThemeCatalog,
-    cache: &ClipCache,
-    character: &Character,
-    category: &str,
-    wanted_states: &[&str],
-) -> Option<Arc<Clip>> {
-    let cc_theme = catalog.cc_theme.as_deref()?;
-    let part = character.parts.get(category)?;
-    if part.id.is_empty() {
-        return None;
-    }
-    let Some(def) = component(catalog, category, &part.id) else {
-        return None;
-    };
-    let Some(file) = state_file(def, wanted_states) else {
-        return None;
-    };
-    let path = store.resolve_cc_component(cc_theme, category, &part.id, file, def.nested);
-    match cache.load(&path) {
-        Ok(c) => Some(c),
-        Err(_) => None,
-    }
-}
+use crate::character::{CharacterAssets, HeadPart};
 
 /// Helper to build the facial state map from a facial expression ID or action default.
 pub fn resolve_face_states(
@@ -105,129 +30,150 @@ pub fn resolve_face_states(
     out
 }
 
-/// Head categories whose state follows the facial expression.
-const FACE_STATE_CATEGORIES: &[&str] = &[
-    "eye",
-    "eyebrow",
-    "mouth",
-    "nose",
-    "faceshape",
-    "hair",
-    "ear",
-    "beard",
-    "mustache",
-    "glasses",
-    "facedecoration",
-];
+/// The mouth to show while a character speaks: the expression stays, and only
+/// the mouth is swapped for a talking one of the same mood. The pairs are those
+/// of the classic player. Best first; some themes lack the moods.
+pub fn speaking_mouths(state: &str) -> Vec<String> {
+    let (view, mood) = match state.strip_prefix("side_") {
+        Some(mood) => ("side_", mood),
+        None => ("", state),
+    };
+    let talking = match mood {
+        "talk_happy" | "happy" | "happy02" | "laugh" | "surprised" | "chewing" | "schemeing" => {
+            "talk_happy"
+        }
+        "talk_sad" | "talk_cry" | "sad" | "cry" | "shock" | "sick" => "talk_sad",
+        "talk_angry" | "angry" | "taunt" => "talk_angry",
+        _ => "talk",
+    };
+    let mut out = vec![format!("{view}{talking}"), format!("{view}talk"), "talk".to_string()];
+    out.dedup();
+    out
+}
 
-/// Load every clip required to draw `character` performing `action`.
-///
-/// `face_states` optionally overrides categories with a facial-expression
-/// state (`head_talk_a` → `mouth = talk_a`). If empty, the action's default
-/// facial expression is used. Categories not present fall back to the
-/// character's selected part state and then `default`.
+/// What a character is doing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Performance<'a> {
+    pub action: &'a str,
+    /// Head part → state, from [`resolve_face_states`].
+    pub faces: BTreeMap<String, String>,
+    pub look_at_camera: bool,
+    pub speaking: bool,
+}
+
+/// The first of these files that can be read. Some files of the classic store
+/// are damaged, and not every part has a drawing for every expression.
+fn first_clip(
+    files: impl IntoIterator<Item = PathBuf>,
+    load: impl Fn(&Path) -> anyhow::Result<Arc<Clip>>,
+) -> Option<Arc<Clip>> {
+    files.into_iter().find_map(|f| load(&f).ok())
+}
+
+/// Load every clip required to draw `character` performing.
 pub fn load_character_assets(
     store: &AssetStore,
     catalog: &ThemeCatalog,
     cache: &ClipCache,
     character: &Character,
-    action: &str,
-    face_states: &BTreeMap<String, String>,
+    doing: &Performance,
 ) -> CharacterAssets {
-    let mut out = CharacterAssets::default();
+    let mut out = CharacterAssets { figure: character.figure, ..Default::default() };
+    let Some(cc_theme) = catalog.cc_theme.as_deref() else {
+        return out;
+    };
     if character.kind != zapper_core::CharacterKind::Modular {
         return out;
     }
+    let shape = catalog.bodyshape(&character.bodyshape);
+    let action = catalog.action_for(Some(&character.bodyshape), doing.action);
+    let dir = |category: &str, id: &str| store.cc_dir(cc_theme).join(category).join(id);
 
-    let action_def = catalog.action_for(Some(&character.bodyshape), action);
-    let auto_face = if face_states.is_empty() {
-        action_def
-            .and_then(|a| a.facial.as_deref())
-            .map(|fid| {
-                let mut m = BTreeMap::new();
-                if let Some(fdef) = catalog.facial(fid) {
-                    for (cat, state) in &fdef.selections {
-                        m.insert(cat.clone(), state.clone());
-                    }
-                }
-                m
-            })
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
+    // What the action is called in the files of one kind of part.
+    let action_files = |category: &str, id: &str| -> Vec<PathBuf> {
+        let chosen = action.and_then(|a| a.selection_state(category));
+        let fallback = shape.map(|s| s.default_action.as_str());
+        let names = chosen.into_iter().chain([doing.action]).chain(fallback);
+        let dir = dir(category, id);
+        names.chain(["stand", "default"]).map(|n| dir.join(format!("{n}.swf"))).collect()
     };
-    let active_face_states = if face_states.is_empty() {
-        &auto_face
-    } else {
-        face_states
-    };
-
-    // Skeleton: action selection -> action id -> "stand" -> "default"
-    let skel_wanted: Vec<&str> = action_def
-        .and_then(|a| a.selection_state("skeleton"))
-        .into_iter()
-        .chain([action, "stand", "default"])
-        .collect();
-    out.skeleton = load_part(store, catalog, cache, character, "skeleton", &skel_wanted);
-    out.action_stop = out.skeleton.as_ref().and_then(|c| c.stop_frame);
-    if out.skeleton.is_none() {
-        // Some themes do not list skeleton states in the catalog; probe the
-        // folder directly.
-        if let Some(cc_theme) = catalog.cc_theme.as_deref() {
-            if let Some(part) = character.parts.get("skeleton") {
-                for file in [format!("{action}.swf"), "stand.swf".to_string(), "default.swf".to_string()] {
-                    let path = store.cc_dir(cc_theme).join("skeleton").join(&part.id).join(&file);
-                    if path.is_file() {
-                        if let Ok(clip) = cache.load(&path) {
-                            out.action_stop = clip.stop_frame;
-                            out.skeleton = Some(clip);
-                            break;
-                        }
-                    }
-                }
-            }
+    // Characters saved by earlier versions have no body of their own in the
+    // newer themes. They wear what their body shape comes with.
+    let mut worn = character.parts.clone();
+    let body = |k: &str| k.starts_with("Go") || matches!(k, "upper_body" | "lower_body");
+    if !worn.keys().any(|k| body(k)) {
+        let usual = shape.into_iter().flat_map(|s| &s.parts);
+        for (k, part) in usual.filter(|(k, _)| body(k) || matches!(k.as_str(), "freeaction" | "skeleton")) {
+            worn.entry(k.clone()).or_insert_with(|| part.clone());
         }
     }
+    let rig_kind = ["freeaction", "skeleton"].into_iter().find(|k| worn.contains_key(*k));
+    if let Some(kind) = rig_kind {
+        // The newer themes keep one set of actions per body shape.
+        let ids = [worn[kind].id.as_str(), character.bodyshape.as_str(), "default"];
+        let files = ids.iter().flat_map(|id| action_files(kind, id));
+        out.rig = first_clip(files, |p| cache.load_rig(p));
+    }
 
-    for (category, part) in &character.parts {
-        if category == "skeleton" || category == "bodyshape" {
+    // What the action is done with: a sword, a microphone.
+    let held = action.and_then(|a| a.props.first());
+    let held = held.and_then(|id| store.resolve_theme_asset(&catalog.id, AssetKind::Prop, id));
+    if let Some(clip) = held.and_then(|p| cache.load_animated(&p).ok()) {
+        out.body.insert("GoProp".into(), clip);
+    }
+
+    let mut head: Vec<(usize, HeadPart)> = Vec::new();
+    for (category, part) in &worn {
+        let kind = category.split("_").next().unwrap_or(category);
+        if part.id.is_empty() || matches!(category.as_str(), "skeleton" | "freeaction" | "bodyshape")
+        {
             continue;
         }
-        if part.x != 0.0
-            || part.y != 0.0
-            || (part.scale_x - 1.0).abs() > 0.0001
-            || (part.scale_y - 1.0).abs() > 0.0001
-            || part.rotation != 0.0
-        {
-            out.part_xforms.insert(
-                category.clone(),
-                translate(part.x, part.y)
-                    * rotate(part.rotation)
-                    * scale(part.scale_x, part.scale_y),
-            );
-        }
-        if part.offset != 0.0 {
-            out.part_offsets.insert(category.clone(), part.offset);
-        }
-        let face_state = active_face_states.get(category).map(|s| s.as_str());
-        let part_state = part.state.as_str();
-        let wanted: Vec<&str> = if FACE_STATE_CATEGORIES.contains(&category.as_str()) {
-            face_state
-                .into_iter()
-                .chain([part_state, "default"])
-                .collect()
-        } else if category == "upper_body" || category == "lower_body" {
-            let sel = action_def.and_then(|a| a.selection_state(category));
-            sel.into_iter()
-                .chain([action, part_state, "default"])
-                .collect()
-        } else {
-            vec![part_state, "default"]
+        let slot = match category.as_str() {
+            "upper_body" => Some("theUpper"),
+            "lower_body" => Some("theLower"),
+            c if c.starts_with("Go") => Some(c),
+            _ => None,
         };
-        if let Some(clip) = load_part(store, catalog, cache, character, category, &wanted) {
-            out.insert(category.clone(), clip);
+        if let Some(slot) = slot {
+            let files = if category.starts_with("Go") {
+                vec![store.cc_dir(cc_theme).join(category).join(format!("{}.swf", part.id))]
+            } else {
+                action_files(category, &part.id)
+            };
+            if let Some(clip) = first_clip(files, |p| cache.load_part(p)) {
+                out.body.insert(slot.to_string(), clip);
+            }
+            continue;
+        }
+        let dir = dir(kind, &part.id);
+        let load = |names: &[&str]| {
+            first_clip(names.iter().map(|n| dir.join(format!("{n}.swf"))), |p| cache.load_part(p))
+        };
+        let state = doing.faces.get(kind).map_or(part.state.as_str(), String::as_str);
+        if kind == "mouth" && doing.speaking {
+            let moods = speaking_mouths(state);
+            let names: Vec<String> = moods.iter().map(|m| format!("{m}_sync")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            if let Some(clip) = load(&names) {
+                let parts = HeadPart::from_part(category, part, &clip, false);
+                head.extend(parts.into_iter().map(|(at, p)| (at, p.speaking())));
+                continue;
+            }
+            // No mouth for each loudness; one that keeps moving will do.
+            let names: Vec<&str> = moods.iter().map(String::as_str).collect();
+            if let Some(clip) = load(&names) {
+                let parts = HeadPart::from_part(category, part, &clip, false);
+                head.extend(parts.into_iter().map(|(at, p)| (at, p.babbling())));
+                continue;
+            }
+        }
+        let side = if state.starts_with("side_") { "side_default" } else { "default" };
+        if let Some(clip) = load(&[state, part.state.as_str(), side, "default", "side_default"]) {
+            head.extend(HeadPart::from_part(category, part, &clip, doing.look_at_camera));
         }
     }
-
+    head.sort_by_key(|(at, _)| *at);
+    out.head = head.into_iter().map(|(_, part)| part).collect();
     out
 }

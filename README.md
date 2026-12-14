@@ -1,28 +1,141 @@
-This is a rust reimplementation of goanimate/wrapper offline.
+<p align="center">
+  <img src="assets/brand/zapper-logo.png" alt="Zapper" width="360">
+</p>
 
-in this readme I want this to be goanimate/wrapper offline but
-rewritten all in rust this will be a cloned version of goanimate
-but in a much faster engine not using flash for its work
-it will still use assets and graphics from goanimate but will use 
-modern ui and much smoother and polished and a clean interface
-I want this Zapper to be a much better way on importing custom themes, characters, and assets for mods and etc sooner in the future.
-but yeah the main focus is getting the video editor and character creator prefectly making it nice looking.
+<p align="center">
+  The classic GoAnimate video maker and character creator, rewritten in Rust.<br>
+  No Flash. No blinding white screen. No endless loading.
+</p>
 
-But yeah this is a much better use when using ai even when ai is used
-this whole project is going to relie on ai if people dont like it they can happily leave and dont even talk about it.
+![The video editor with a Comedy World character selected](docs/images/editor.png)
 
-The main themes I really want in this are
+> [!IMPORTANT]
+> **AI notice:** Zapper is made mostly with AI tools. They wrote most of the code,
+> the tests and the documentation, this page included. The ideas, direction and
+> feedback come from a person. If AI-made software is not for you, that is fine,
+> but this project will keep relying on it.
 
-Comedy World (THE MUST ADD)
-Lil Peepz
-Cartoon Classics
-Stick Figure
-Anime
-Politics & Celebrity
+## What is Zapper?
 
-Much More Classic themes as well (Like Ben 10 & Domo)
+Zapper is a fan project that brings back the GoAnimate Legacy Video Maker, in the
+spirit of [Wrapper: Offline](https://github.com/wrapper-offline/wrapper-offline).
+It uses the original artwork, but everything that runs is new: the animation
+engine, the editor and the character creator. SWF files are only read as data, and
+no Flash Player, ActionScript or Ruffle is involved.
 
+The goal is to keep what made GoAnimate fun and make it fast, smooth and easy on
+the eyes.
 
-PLEASE DONT ADD BUSINESS FRIENDLY BUT MAKE IT OPTIONAL FOR PEOPLE WHO HAVE A THEME COPY OF IT.
-The Reason why is that Vyond still uses business friendly
-and its basically paid to use which could lead into a take down if we add bussiness friendly but if someone has the files for it they can happily import there file into the project and we can avoid any take down notice from it. but it was the reason why people stopped and hated on alvin hung and yeah thats why business friendly is not gonna be added into this. the project is not afiliated with Vyond, Goanimate, Nor Alvin Hung. this is a fans project that wants to see a reimplementation of classic goanimate and rework its original stuff into rust. 
+## What it can do
+
+**Video editor**
+- The classic layout: tray on the left, stage in the middle, timeline below
+- Scenes, movement paths, enter and exit slides, camera shots, effects and speech bubbles
+- Backgrounds that move while you edit, with furniture you can drag around
+- Actions you can try on the stage by pointing at them
+- Characters that look into the camera with one click
+- Export to MP4
+
+**Character creator**
+- Drag, resize and turn eyes, hair, mouths, glasses or the whole head
+- Colors, body shapes, extras, undo and "Surprise me"
+- Saved characters can be used in every video
+
+**Voices**
+- Text to speech, microphone recording and audio files
+- Mouths that follow the loudness of the voice
+- Some of the original voices, such as Joey, Salli, Ivy, Eric and Brian
+
+**Old videos**
+- Opens classic movie ZIP files, with their characters, scenes, sounds and speech
+
+![The character creator](docs/images/creator.png)
+
+## Themes
+
+| Theme | What you get |
+| --- | --- |
+| **Comedy World** | Character creator |
+| **Lil' Peepz** | Character creator |
+| **Anime** | Character creator |
+| **Cartoon Classics** | Ready-made characters |
+| **Stick Figure** | Ready-made characters |
+| **Politics & Celebrity** | Ready-made characters |
+
+Many more classic themes work too, including Ben 10, Domo, Chibi Peepz, Space
+Citizens, Street Fighter and Star Trek. `zapper-cli themes` lists the ones you have.
+
+![The Cartoon Classics theme](docs/images/cartoon-classics.png)
+
+### What about Business Friendly?
+
+It is not included, and it will not be. Vyond still uses that theme and charges for
+it, so shipping it could get this project taken down. Support is meant to stay
+optional, for people who have their own copy of the files.
+
+## Getting started
+
+Zapper is developed and tested on Linux. Other systems have not been tried.
+
+**1. Install what it needs**
+
+- [Rust](https://rustup.rs)
+- `ffmpeg` (with `ffplay`), `espeak-ng` and `curl`
+- For the microphone: `pw-record`, `parecord` or `arecord`
+
+**2. Get the classic artwork**
+
+The themes are **not** in this repository. Zapper reads them from a copy of Wrapper:
+Offline. Put `wrapper-offline-main` in your home folder, or point Zapper at its
+store (the folder with `themelist.xml` in it):
+
+```sh
+export ZAPPER_ASSETS=/path/to/the/store
+```
+
+**3. Build and run**
+
+```sh
+cargo build --release
+./target/release/zapper
+```
+
+To add Zapper to your application menu, run `sh assets/linux/install.sh`.
+
+### From a terminal
+
+```sh
+zapper-cli import movie.zip movie.json
+zapper-cli export movie.zip movie.mp4 --height 1080
+```
+
+`zapper-cli help` shows the rest.
+
+## Good to know
+
+- **Original voices are online.** The words of a line are sent to the website that
+  makes the voice the first time it is spoken, and the sound is then kept on your
+  computer. If the site does not answer, `espeak-ng` speaks instead. You can switch
+  online voices off in the settings. Everything else works offline.
+- **Not every old voice is back.** The ones that are gone use `espeak-ng`.
+- **It is still being worked on.** Save often, and expect a few rough edges.
+
+## What is next
+
+- Easier importing of custom themes, characters and other assets for mods
+- More polish for the editor and the character creator
+
+## For developers
+
+- [How Zapper fits together](docs/ARCHITECTURE.md)
+- [Animation rules](docs/ANIMATION.md), worked out from the original player
+- [Importing classic movies](docs/IMPORTING.md)
+
+Run the tests with `cargo test --workspace`. Tests that need the classic artwork
+pass without doing anything when it is missing.
+
+## Disclaimer
+
+Zapper is a fan project. It is not affiliated with or endorsed by Vyond, GoAnimate
+or Alvin Hung. The classic artwork, characters, sounds and names belong to their
+owners.

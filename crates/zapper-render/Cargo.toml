@@ -12,6 +12,7 @@ tiny-skia.workspace = true
 ab_glyph.workspace = true
 zapper-core.workspace = true
 zapper-assets.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

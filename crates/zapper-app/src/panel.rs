@@ -1,0 +1,1161 @@
+//! Settings of whatever is selected. Like in the classic editor they take the
+//! place of the asset tray until they are closed.
+
+use std::ops::RangeInclusive;
+
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Vec2};
+use zapper_core::{
+    ActionCue, AssetKind, CameraKey, Character, CharacterKind, MotionPoint, Scene,
+};
+
+use crate::app::{bubble_kind_name, truncate, PanelTab, Selection, TrayTab, ZapperApp};
+use crate::edit::{self, End, Side, FRAME, SHORTEST_SCENE};
+use crate::icons::{self, Icon};
+use crate::thumbs::Shot;
+use crate::theme::{self, slider, DANGER, MUTED, NAVY, TEXT};
+use crate::tray::{self, look, scroll, Grid, Pick, BUBBLES};
+
+/// A number the user can type or drag. Values outside `range` are left alone
+/// until they are edited.
+fn number(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: &mut f32,
+    speed: f32,
+    range: RangeInclusive<f32>,
+    unit: &str,
+) -> bool {
+    ui.label(name);
+    let field = egui::DragValue::new(value)
+        .speed(speed)
+        .range(range)
+        .clamp_existing_to_range(false)
+        .max_decimals(2)
+        .suffix(unit);
+    let changed = ui.add(field).changed();
+    ui.end_row();
+    changed
+}
+
+fn fields(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .min_col_width(80.0)
+        .show(ui, add);
+}
+
+const ANYWHERE: RangeInclusive<f32> = -5000.0..=5000.0;
+const TIME: RangeInclusive<f32> = 0.0..=600.0;
+
+/// When an object comes and goes. A length of zero lasts to the scene's end.
+fn timing(ui: &mut egui::Ui, start: &mut f32, duration: &mut f32, scene_length: f32) -> bool {
+    let mut changed = number(ui, "Appears at", start, 0.05, TIME, " s");
+    ui.label("Stays");
+    let mut whole = *duration <= 0.0;
+    if ui.checkbox(&mut whole, "until the scene ends").changed() {
+        *duration = if whole { 0.0 } else { (scene_length - *start).max(0.5) };
+        changed = true;
+    }
+    ui.end_row();
+    if *duration > 0.0 {
+        changed |= number(ui, "Length", duration, 0.05, FRAME..=600.0, " s");
+    }
+    changed
+}
+
+impl ZapperApp {
+    pub(crate) fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        // Undo, for example, can take the selected object away.
+        if !self.selection_exists() {
+            self.selected = Selection::None;
+            return;
+        }
+        let what = self.selected.clone();
+        let (title, name) = self.settings_title(&what);
+        let mut close = false;
+        egui::Frame::default()
+            .fill(NAVY)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(14.0).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = icons::sized_button(ui, Icon::Close, true, "Back to the tray (Esc)", 24.0)
+                            .clicked();
+                    });
+                });
+                ui.horizontal(|ui| {
+                    self.avatar(ui, &what);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(truncate(&name, 34)).size(13.0).color(MUTED));
+                        self.object_buttons(ui, 30.0);
+                    });
+                });
+            });
+        if close {
+            self.selected = Selection::None;
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 7.0;
+        let tabs: &[(PanelTab, &str)] = match what {
+            Selection::Actor(_) => &[
+                (PanelTab::Actions, "ACTIONS"),
+                (PanelTab::Voice, "VOICE"),
+                (PanelTab::Moves, "ENTER/EXIT"),
+                (PanelTab::More, "MORE"),
+            ],
+            Selection::Prop(_) => &[(PanelTab::Moves, "ENTER/EXIT"), (PanelTab::More, "MORE")],
+            _ => &[],
+        };
+        let mut open = self.panel_tab;
+        if !tabs.is_empty() {
+            let current = tabs.iter().position(|(t, _)| *t == open).unwrap_or(0);
+            open = tabs[current].0;
+            let names: Vec<&str> = tabs.iter().map(|(_, n)| *n).collect();
+            if let Some(i) = tray::tabs(ui, &names, current) {
+                open = tabs[i].0;
+                self.panel_tab = open;
+            }
+        }
+        if let (Selection::Actor(id), PanelTab::Actions) = (&what, open) {
+            self.actions_tab(ui, id);
+            return;
+        }
+        egui::Frame::default().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+            match (&what, open) {
+                (Selection::Actor(id), PanelTab::Voice) => self.voice_tab(ui, id),
+                (Selection::Actor(_) | Selection::Prop(_), PanelTab::Moves) => {
+                    scroll(ui, "moves", |ui| self.moves_tab(ui, &what));
+                }
+                _ => scroll(ui, "more", |ui| match &what {
+                    Selection::Actor(id) => self.actor_fields(ui, id),
+                    Selection::Prop(id) => self.prop_fields(ui, id),
+                    Selection::Bubble(id) => self.bubble_fields(ui, id),
+                    Selection::Effect(id) => self.effect_fields(ui, id),
+                    Selection::Sound(id) => self.sound_fields(ui, id),
+                    Selection::Scene => self.scene_fields(ui),
+                    Selection::Backdrop | Selection::BackdropPart(_) => self.backdrop_fields(ui, &what),
+                    Selection::Camera(i) => self.camera_fields(ui, *i),
+                    Selection::None => {}
+                }),
+            }
+        });
+    }
+
+    fn settings_title(&self, what: &Selection) -> (&'static str, String) {
+        let scene = self.scene();
+        match what {
+            Selection::Actor(id) => {
+                let name = scene.actor(id).map(|a| a.name.clone());
+                ("Character Settings", name.unwrap_or_default())
+            }
+            Selection::Prop(id) => {
+                let found = scene.props.iter().find(|p| p.id == *id);
+                ("Prop Settings", found.map(|p| p.name.clone()).unwrap_or_default())
+            }
+            Selection::Bubble(id) => {
+                let found = scene.bubbles.iter().find(|b| b.id == *id);
+                let name = found.map(|b| bubble_kind_name(b.kind).to_string());
+                ("Text Settings", name.unwrap_or_default())
+            }
+            Selection::Effect(id) => {
+                let found = scene.effects.iter().find(|e| e.id == *id);
+                let name = found.map(|e| match e.scripted() {
+                    Some(s) => s.name().to_string(),
+                    None => e.name.clone(),
+                });
+                ("Effect Settings", name.unwrap_or_default())
+            }
+            Selection::Sound(id) => {
+                let found = edit::find_sound(&self.project, id);
+                let name = found.map(|(s, n)| self.project.scenes[s].sounds[n].name.clone());
+                ("Sound Settings", name.unwrap_or_default())
+            }
+            Selection::Backdrop | Selection::BackdropPart(_) => {
+                let name = scene.background.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+                match what {
+                    Selection::Backdrop => ("Background Settings", name),
+                    _ => ("Part of the Background", name),
+                }
+            }
+            Selection::Camera(_) => ("Camera Settings", format!("Scene {}", self.scene_index + 1)),
+            Selection::Scene | Selection::None => {
+                ("Scene Settings", format!("Scene {}", self.scene_index + 1))
+            }
+        }
+    }
+
+    /// The picture at the top of the settings.
+    fn avatar(&mut self, ui: &mut egui::Ui, what: &Selection) {
+        let texture = match what {
+            Selection::Actor(id) => self.character_of(id).and_then(|c| {
+                self.pose_thumb(&look(&c), "", "", Shot::Face, || c.clone())
+            }),
+            Selection::Prop(id) => {
+                let asset = self.scene().props.iter().find(|p| p.id == *id);
+                let asset = asset.map(|p| p.asset_id.clone()).unwrap_or_default();
+                let catalog = self.catalog.clone();
+                let entry = catalog.props.iter().find(|p| p.id == asset);
+                entry.and_then(|e| self.clip_thumb(e, AssetKind::Prop))
+            }
+            _ => None,
+        };
+        let Some(texture) = texture else { return };
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
+        ui.painter().rect_filled(rect, 5.0, theme::BACKDROP);
+        let size = texture.size_vec2();
+        let shown = Rect::from_center_size(rect.center(), size * (50.0 / size.max_elem()));
+        let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().image(texture.id(), shown, uv, Color32::WHITE);
+    }
+
+    /// Movement, flip, layers and delete. Also the bar floating over the stage.
+    pub(crate) fn object_buttons(&mut self, ui: &mut egui::Ui, side: f32) {
+        let what = self.selected.clone();
+        let button = |ui: &mut egui::Ui, icon, tip| icons::sized_button(ui, icon, true, tip, side).clicked();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let moves = matches!(what, Selection::Actor(_) | Selection::Prop(_));
+            let backdrop = matches!(what, Selection::Backdrop | Selection::BackdropPart(_));
+            if backdrop {
+                if button(ui, Icon::Flip, "Flip") {
+                    edit::place(self.scene_mut(), &what, End::Both, |p| p.flip = !p.flip);
+                    self.mark_dirty();
+                }
+                if button(ui, Icon::Undo, "Put back") {
+                    edit::put_back(self.scene_mut(), &what);
+                    self.mark_dirty();
+                }
+            }
+            let layered = moves || matches!(what, Selection::Bubble(_) | Selection::Effect(_));
+            if moves {
+                let has = edit::motion(self.scene(), &what).is_some();
+                let tip = if has { "Remove the movement" } else { "Add a movement" };
+                if button(ui, Icon::Movement, tip) {
+                    let stage = self.stage_size();
+                    if has {
+                        edit::remove_movement(self.scene_mut(), &what, stage);
+                    } else {
+                        edit::add_movement(self.scene_mut(), &what, stage.0);
+                        self.seek(self.project.scene_start(self.scene_index));
+                    }
+                    self.mark_dirty();
+                }
+                if button(ui, Icon::Flip, "Flip") {
+                    let end = self.active_end();
+                    edit::place(self.scene_mut(), &what, end, |p| p.flip = !p.flip);
+                    self.mark_dirty();
+                }
+            }
+            if layered {
+                if button(ui, Icon::Forward, "Bring forward") {
+                    edit::change_layer(self.scene_mut(), &what, true);
+                    self.mark_dirty();
+                }
+                if button(ui, Icon::Backward, "Send backward") {
+                    edit::change_layer(self.scene_mut(), &what, false);
+                    self.mark_dirty();
+                }
+            }
+            if layered || backdrop || matches!(what, Selection::Sound(_) | Selection::Camera(_)) {
+                if button(ui, Icon::Trash, "Delete") {
+                    self.delete_selected();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn character_of(&self, actor_id: &str) -> Option<Character> {
+        let actor = self.scene().actor(actor_id)?;
+        self.project.character(&actor.character_id).cloned()
+    }
+
+    // -- Characters --------------------------------------------------------
+
+    /// Id, name and group of everything a character can do.
+    fn actions_of(&self, character: &Character) -> Vec<(String, String, String)> {
+        let catalog = &self.catalog;
+        if character.kind == CharacterKind::Prebuilt {
+            let id = character.prebuilt_id.as_deref().unwrap_or_default();
+            let found = catalog.prebuilt(id);
+            return found.map_or_else(Vec::new, |p| {
+                p.actions
+                    .iter()
+                    .map(|a| (a.id.clone(), a.name.clone(), a.category.clone()))
+                    .collect()
+            });
+        }
+        let all = catalog.actions_for(Some(&character.bodyshape));
+        let mut all: Vec<_> = all.into_iter().map(|a| (a.id, a.name, a.category)).collect();
+        // Plain standing is what people come back to most.
+        all.sort_by_key(|a| a.0 != "stand");
+        all
+    }
+
+    fn facials_of(&self, character: &Character) -> Vec<(String, String)> {
+        let catalog = &self.catalog;
+        if character.kind == CharacterKind::Prebuilt {
+            let id = character.prebuilt_id.as_deref().unwrap_or_default();
+            return catalog.prebuilt(id).map_or_else(Vec::new, |p| {
+                p.facials.iter().map(|f| (f.id.clone(), f.name.clone())).collect()
+            });
+        }
+        catalog.facials.iter().map(|f| (f.id.clone(), f.name.clone())).collect()
+    }
+
+    /// The action that counts at the playhead.
+    fn cue_index(&self, actor_id: &str) -> Option<usize> {
+        let actor = self.scene().actor(actor_id)?;
+        let t = (self.local_time() - actor.start).max(0.0);
+        let cue = actor.cue_at(t)?;
+        actor.cues.iter().position(|c| std::ptr::eq(c, cue))
+    }
+
+    /// Change what a character does or how it looks from the playhead's cue on.
+    fn change_cue(&mut self, actor_id: &str, change: impl FnOnce(&mut ActionCue)) {
+        let index = self.cue_index(actor_id);
+        let Some(actor) = self.scene_mut().actor_mut(actor_id) else {
+            return;
+        };
+        match index {
+            Some(i) => change(&mut actor.cues[i]),
+            None => {
+                let mut cue = standing(0.0);
+                change(&mut cue);
+                actor.cues.push(cue);
+            }
+        }
+        self.mark_dirty();
+    }
+
+    fn actions_tab(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(character) = self.character_of(id) else {
+            theme::muted(ui, "This character has no look of its own. It only speaks.");
+            return;
+        };
+        let actions = self.actions_of(&character);
+        let mut names: Vec<String> = Vec::new();
+        for (_, _, group) in &actions {
+            let title = group_title(group);
+            if !names.contains(&title) {
+                names.push(title);
+            }
+        }
+        let cue = self
+            .cue_index(id)
+            .map(|i| self.scene().actor(id).expect("selected").cues[i].clone())
+            .unwrap_or_else(|| standing(0.0));
+        let look = look(&character);
+        let flip = self.scene().actor(id).is_some_and(|a| a.flip);
+        let full = ui.available_rect_before_wrap();
+        ui.advance_cursor_after_rect(full);
+        let side = 104.0;
+        let (body, foot) = full.split_top_bottom_at_y(full.bottom() - 84.0);
+
+        // Groups on the left.
+        let list = body.with_max_x(body.left() + side);
+        ui.painter().rect_filled(full.with_max_x(full.left() + side), 0.0, theme::TRAY);
+        let current = self.action_group.min(names.len().saturating_sub(1));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+            ui.set_clip_rect(list.intersect(ui.clip_rect()));
+            let picked = tray::groups(ui, "actions", &mut self.action_search, &names, current);
+            if let Some(i) = picked {
+                self.action_group = i;
+            }
+        });
+
+        // Pictures of the character doing each action.
+        let query = self.action_search.to_lowercase();
+        let shown: Vec<&(String, String, String)> = actions
+            .iter()
+            .filter(|(_, name, group)| {
+                if query.is_empty() {
+                    names.get(current).is_some_and(|n| *n == group_title(group))
+                } else {
+                    name.to_lowercase().contains(&query)
+                }
+            })
+            .collect();
+        let labels: Vec<String> = shown.iter().map(|a| a.1.clone()).collect();
+        let grid_rect = body.with_min_x(body.left() + side).shrink(6.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
+            ui.set_clip_rect(grid_rect.expand(6.0).intersect(ui.clip_rect()));
+            scroll(ui, "action_grid", |ui| {
+                let grid = Grid {
+                    id: "action",
+                    columns: 3,
+                    shape: 1.28,
+                    labels: true,
+                    current: shown.iter().position(|a| a.0 == cue.action_id),
+                    plus: None,
+                };
+                let pick = self.picture_grid(ui, grid, &labels, None, |app, i| {
+                    app.pose_thumb(&look, &shown[i].0, "", Shot::Action { flip }, || character.clone())
+                });
+                if let Some(Pick::Hover(i)) = pick {
+                    self.tryout_next = Some((id.to_string(), shown[i].0.clone()));
+                }
+                if let Some(Pick::Click(i)) = pick {
+                    let action = shown[i].0.clone();
+                    self.change_cue(id, |c| {
+                        c.action_id = action;
+                        // A newly chosen action starts from its beginning.
+                        c.phase = 0.0;
+                    });
+                }
+            });
+        });
+
+        // Expression and the list of changes during the scene.
+        let left = foot.with_max_x(foot.left() + side);
+        for (i, text) in ["Expression", "In this scene"].iter().enumerate() {
+            ui.painter().text(
+                left.left_top() + Vec2::new(8.0, 22.0 + 40.0 * i as f32),
+                egui::Align2::LEFT_CENTER,
+                *text,
+                egui::FontId::proportional(12.5),
+                Color32::from_rgb(205, 217, 243),
+            );
+        }
+        let right = foot.with_min_x(foot.left() + side).shrink2(Vec2::new(8.0, 6.0));
+        ui.painter().rect_filled(foot.with_min_x(left.right()), 0.0, theme::PANEL_ALT);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+            ui.horizontal(|ui| self.expression_menu(ui, id, &character, &look, &cue));
+            ui.add_space(2.0);
+            egui::ScrollArea::horizontal().id_salt("cues").show(ui, |ui| {
+                ui.horizontal(|ui| self.cue_chips(ui, id, &actions));
+            });
+        });
+    }
+
+    fn expression_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        character: &Character,
+        look: &str,
+        cue: &ActionCue,
+    ) {
+        let faces = self.facials_of(character);
+        let face = cue.facial_id.clone().unwrap_or_default();
+        let picture = self.pose_thumb(look, &cue.action_id, &face, Shot::Face, || character.clone());
+        if let Some(texture) = picture {
+            ui.add(egui::Image::new((texture.id(), Vec2::splat(30.0))));
+        }
+        let current = match &cue.facial_id {
+            None => "Auto".to_string(),
+            Some(f) => faces
+                .iter()
+                .find(|(i, _)| i == f)
+                .map_or_else(|| f.clone(), |(_, n)| n.clone()),
+        };
+        let mut pick: Option<Option<String>> = None;
+        egui::ComboBox::from_id_salt("expression")
+            .selected_text(truncate(&current, 20))
+            .width(ui.available_width() - 42.0)
+            .height(320.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(cue.facial_id.is_none(), "Auto").clicked() {
+                    pick = Some(None);
+                }
+                for (f, name) in &faces {
+                    let on = cue.facial_id.as_ref() == Some(f);
+                    if ui.selectable_label(on, name).clicked() {
+                        pick = Some(Some(f.clone()));
+                    }
+                }
+            });
+        if let Some(face) = pick {
+            self.change_cue(id, |c| c.facial_id = face);
+        }
+        let on = self.scene().actor(id).is_some_and(|a| a.look_at_camera);
+        // Ready-made characters have their eyes painted on.
+        let can = character.kind == CharacterKind::Modular;
+        let tip = match (can, on) {
+            (false, _) => "This character's eyes cannot be turned",
+            (_, true) => "Looking at the camera. Click to look away again",
+            _ => "Look at the camera",
+        };
+        if icons::toggle(ui, Icon::Eye, can, on, tip).clicked() {
+            if let Some(a) = self.scene_mut().actor_mut(id) {
+                a.look_at_camera = !on;
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// One button for each change of action, and one to add a change.
+    fn cue_chips(&mut self, ui: &mut egui::Ui, id: &str, actions: &[(String, String, String)]) {
+        let Some(actor) = self.scene().actor(id) else {
+            return;
+        };
+        let (cues, start) = (actor.cues.clone(), actor.start);
+        let current = self.cue_index(id);
+        let mut order: Vec<usize> = (0..cues.len()).collect();
+        order.sort_by(|a, b| cues[*a].time.total_cmp(&cues[*b].time));
+        let mut remove = None;
+        for i in order {
+            let cue = &cues[i];
+            let name = actions
+                .iter()
+                .find(|a| a.0 == cue.action_id)
+                .map_or(cue.action_id.as_str(), |a| a.1.as_str());
+            let text = RichText::new(format!("{:.1}s {}", cue.time, truncate(name, 14))).size(11.0);
+            let chip = ui
+                .selectable_label(current == Some(i), text)
+                .on_hover_text("Click to go there. Right-click to change the time or remove it.");
+            if chip.clicked() {
+                self.seek(self.project.scene_start(self.scene_index) + start + cue.time);
+            }
+            chip.context_menu(|ui| {
+                let mut time = cue.time;
+                fields(ui, "cue_time", |ui| {
+                    if number(ui, "Starts at", &mut time, 0.05, TIME, " s") {
+                        if let Some(a) = self.scene_mut().actor_mut(id) {
+                            a.cues[i].time = time;
+                        }
+                        self.mark_dirty();
+                    }
+                });
+                if cues.len() > 1 && ui.button("Remove").clicked() {
+                    remove = Some(i);
+                    ui.close_menu();
+                }
+            });
+        }
+        if let Some(i) = remove {
+            if let Some(a) = self.scene_mut().actor_mut(id) {
+                a.cues.remove(i);
+            }
+            self.mark_dirty();
+            return;
+        }
+        let now = (self.local_time() - start).max(0.0);
+        let taken = cues.iter().any(|c| (c.time - now).abs() < FRAME);
+        let tip = if taken {
+            "Move the playhead to where the character should do something else"
+        } else {
+            "Do something else from the playhead on"
+        };
+        if icons::sized_button(ui, Icon::Plus, !taken, tip, 22.0).clicked() {
+            let like = current.map_or_else(|| standing(now), |i| cues[i].clone());
+            let phase = like.phase + (now - like.time).max(0.0);
+            if let Some(a) = self.scene_mut().actor_mut(id) {
+                a.cues.push(ActionCue { time: now, phase, ..like });
+            }
+            self.mark_dirty();
+        }
+    }
+
+    fn actor_fields(&mut self, ui: &mut egui::Ui, id: &str) {
+        let length = self.scene().duration;
+        let Some(a) = self.scene_mut().actor_mut(id) else {
+            return;
+        };
+        let before = a.clone();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(f32::INFINITY));
+        });
+        fields(ui, "actor", |ui| {
+            changed |= number(ui, "X", &mut a.x, 1.0, ANYWHERE, "");
+            changed |= number(ui, "Y", &mut a.y, 1.0, ANYWHERE, "");
+            ui.label("Size");
+            changed |= ui.add(slider(&mut a.scale, 0.1..=4.0)).changed();
+            ui.end_row();
+            ui.label("Height");
+            changed |= ui.add(slider(&mut a.stretch, 0.3..=3.0)).changed();
+            ui.end_row();
+            ui.label("Rotation");
+            changed |= ui.add(slider(&mut a.rotation, -180.0..=180.0).suffix("°")).changed();
+            ui.end_row();
+            ui.label("Opacity");
+            changed |= ui.add(slider(&mut a.opacity, 0.0..=1.0)).changed();
+            ui.end_row();
+            ui.label("Layer");
+            changed |= ui.add(egui::DragValue::new(&mut a.layer)).changed();
+            ui.end_row();
+            changed |= timing(ui, &mut a.start, &mut a.duration, length);
+        });
+        changed |= ui.checkbox(&mut a.hidden, "Hidden").changed();
+        if changed {
+            let moved = (a.x, a.y, a.scale, a.stretch, a.rotation)
+                != (before.x, before.y, before.scale, before.stretch, before.rotation);
+            if moved && a.motion.is_some() {
+                let after = std::mem::replace(a, before.clone());
+                a.layer = after.layer;
+                (a.opacity, a.start, a.duration, a.hidden) =
+                    (after.opacity, after.start, after.duration, after.hidden);
+                let what = Selection::Actor(id.to_string());
+                let grow = after.scale / before.scale.max(0.001);
+                let taller = grow * after.stretch / before.stretch.max(0.001);
+                edit::place(self.scene_mut(), &what, End::Both, |p| {
+                    p.x += after.x - before.x;
+                    p.y += after.y - before.y;
+                    p.scale_x *= grow;
+                    p.scale_y *= taller;
+                    p.rotation += after.rotation - before.rotation;
+                });
+            }
+            self.mark_dirty();
+        }
+        ui.add_space(10.0);
+        if let Some(character) = self.character_of(id) {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Edit in Character Creator").clicked() {
+                    self.edit_character(character.clone());
+                }
+                if self.library.get(&character.id).is_none()
+                    && ui.button("Keep in My characters").clicked()
+                {
+                    self.keep_character(&character);
+                }
+            });
+        }
+    }
+
+    // -- Movement ----------------------------------------------------------
+
+    fn moves_tab(&mut self, ui: &mut egui::Ui, what: &Selection) {
+        let stage = self.stage_size();
+        let length = self.scene().duration;
+        theme::section(ui, "Add a motion");
+        let mut done = false;
+        ui.horizontal(|ui| {
+            for (name, enter) in [("Enter from", true), ("Exit to", false)] {
+                ui.menu_button(format!("{name} ⏷"), |ui| {
+                    for side in Side::ALL {
+                        if ui.button(side.name()).clicked() {
+                            let scene = self.scene_mut();
+                            if enter {
+                                edit::slide_in(scene, what, side, stage);
+                            } else {
+                                edit::slide_out(scene, what, side, stage);
+                            }
+                            done = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            let has = edit::motion(self.scene(), what).is_some();
+            if ui.add_enabled(!has, egui::Button::new("Move")).clicked() {
+                edit::add_movement(self.scene_mut(), what, stage.0);
+                done = true;
+            }
+        });
+        if done {
+            self.seek(self.project.scene_start(self.scene_index));
+        }
+        theme::section(ui, "Your enter / exit motions");
+        let Some(Some(path)) = edit::motion_mut(self.scene_mut(), what) else {
+            theme::muted(ui, "None yet. A motion can also start with the arrow button above.");
+            self.timing_fields(ui, what, length);
+            return;
+        };
+        let mut changed = false;
+        let count = path.keys.len();
+        if count > 5 {
+            // A drawn curve: its timing can change, its shape is edited on stage.
+            let (from, to) = (path.keys[0].t, path.keys[count - 1].t);
+            let (mut delay, mut duration) = (from, to - from);
+            motion_card(ui, "Motion path", 0, |ui| {
+                changed |= number(ui, "Delay", &mut delay, 0.05, TIME, " s");
+                changed |= number(ui, "Duration", &mut duration, 0.05, FRAME..=600.0, " s");
+            });
+            if changed {
+                let stretch = duration / (to - from).max(0.0001);
+                for k in &mut path.keys {
+                    k.t = delay + (k.t - from) * stretch;
+                }
+            }
+        } else {
+            let outside = |k: &MotionPoint| k.x < -20.0 || k.x > stage.0 + 20.0 || k.y < 0.0 || k.y > stage.1 + 80.0;
+            for i in 1..count {
+                let (a, b) = (path.keys[i - 1], path.keys[i]);
+                if same_place(&a, &b) {
+                    continue;
+                }
+                let name = match (outside(&a), outside(&b)) {
+                    (true, false) => "Enter",
+                    (false, true) => "Exit",
+                    _ => "Move",
+                };
+                let (mut delay, mut duration) = (a.t, b.t - a.t);
+                let mut edited = false;
+                motion_card(ui, name, i, |ui| {
+                    edited |= number(ui, "Delay", &mut delay, 0.05, TIME, " s");
+                    edited |= number(ui, "Duration", &mut duration, 0.05, FRAME..=600.0, " s");
+                });
+                if edited {
+                    // Stay between the motions before and after this one.
+                    let least = if i > 1 { path.keys[i - 2].t } else { 0.0 };
+                    let most = path.keys.get(i + 1).map_or(600.0, |k| k.t);
+                    let from = delay.clamp(least, (most - FRAME).max(least));
+                    path.keys[i - 1].t = from;
+                    path.keys[i].t = (from + duration).clamp(from + FRAME, most.max(from + FRAME));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        if ui.button(RichText::new("Remove all motions").color(DANGER)).clicked() {
+            edit::remove_movement(self.scene_mut(), what, stage);
+            self.mark_dirty();
+        }
+        theme::muted(ui, "Drag the faded copy on the stage to choose where a motion ends.");
+        self.timing_fields(ui, what, length);
+    }
+
+    fn timing_fields(&mut self, ui: &mut egui::Ui, what: &Selection, length: f32) {
+        theme::section(ui, "Timing");
+        let scene = self.scene_mut();
+        let times = match what {
+            Selection::Actor(id) => scene.actor_mut(id).map(|a| (&mut a.start, &mut a.duration)),
+            Selection::Prop(id) => scene
+                .props
+                .iter_mut()
+                .find(|p| p.id == *id)
+                .map(|p| (&mut p.start, &mut p.duration)),
+            _ => None,
+        };
+        let mut changed = false;
+        if let Some((start, duration)) = times {
+            fields(ui, "timing", |ui| changed = timing(ui, start, duration, length));
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    // -- Props, bubbles, effects and sounds --------------------------------
+
+    fn prop_fields(&mut self, ui: &mut egui::Ui, id: &str) {
+        let length = self.scene().duration;
+        let Some(p) = self.scene_mut().props.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        let before = p.clone();
+        let mut changed = false;
+        fields(ui, "prop", |ui| {
+            changed |= number(ui, "X", &mut p.x, 1.0, ANYWHERE, "");
+            changed |= number(ui, "Y", &mut p.y, 1.0, ANYWHERE, "");
+            ui.label("Width");
+            changed |= ui.add(slider(&mut p.scale_x, 0.1..=4.0)).changed();
+            ui.end_row();
+            ui.label("Height");
+            changed |= ui.add(slider(&mut p.scale_y, 0.1..=4.0)).changed();
+            ui.end_row();
+            ui.label("Rotation");
+            changed |= ui.add(slider(&mut p.rotation, -180.0..=180.0).suffix("°")).changed();
+            ui.end_row();
+            ui.label("Opacity");
+            changed |= ui.add(slider(&mut p.opacity, 0.0..=1.0)).changed();
+            ui.end_row();
+            ui.label("Layer");
+            changed |= ui.add(egui::DragValue::new(&mut p.layer)).changed();
+            ui.end_row();
+            changed |= timing(ui, &mut p.start, &mut p.duration, length);
+        });
+        changed |= ui.checkbox(&mut p.hidden, "Hidden").changed();
+        if !changed {
+            return;
+        }
+        let after = p.clone();
+        if after.motion.is_some() {
+            (p.x, p.y, p.rotation) = (before.x, before.y, before.rotation);
+            (p.scale_x, p.scale_y) = (before.scale_x, before.scale_y);
+            let what = Selection::Prop(id.to_string());
+            edit::place(self.scene_mut(), &what, End::Both, |at| {
+                at.x += after.x - before.x;
+                at.y += after.y - before.y;
+                at.scale_x *= after.scale_x / before.scale_x.max(0.001);
+                at.scale_y *= after.scale_y / before.scale_y.max(0.001);
+                at.rotation += after.rotation - before.rotation;
+            });
+        }
+        self.mark_dirty();
+    }
+
+    fn backdrop_fields(&mut self, ui: &mut egui::Ui, what: &Selection) {
+        let Some(bg) = self.scene_mut().background.as_mut() else { return };
+        let mut changed = false;
+        fields(ui, "backdrop", |ui| match what {
+            Selection::BackdropPart(depth) => {
+                let mut part = bg.parts.get(depth).cloned().unwrap_or_default();
+                changed |= number(ui, "Move X", &mut part.x, 1.0, ANYWHERE, "");
+                changed |= number(ui, "Move Y", &mut part.y, 1.0, ANYWHERE, "");
+                ui.label("Size");
+                changed |= ui.add(slider(&mut part.scale, 0.1..=4.0)).changed();
+                ui.end_row();
+                ui.label("Rotation");
+                changed |= ui.add(slider(&mut part.rotation, -180.0..=180.0).suffix("°")).changed();
+                ui.end_row();
+                if changed {
+                    bg.parts.insert(*depth, part);
+                }
+            }
+            _ => {
+                changed |= number(ui, "Move X", &mut bg.x, 1.0, ANYWHERE, "");
+                changed |= number(ui, "Move Y", &mut bg.y, 1.0, ANYWHERE, "");
+                ui.label("Size");
+                changed |= ui.add(slider(&mut bg.scale, 0.5..=4.0)).changed();
+                ui.end_row();
+            }
+        });
+        let removed = bg.parts.values().filter(|p| p.removed).count();
+        if removed > 0 && ui.button(format!("Bring back deleted parts ({removed})")).clicked() {
+            bg.parts.retain(|_, p| !p.removed);
+            changed = true;
+        }
+        if matches!(what, Selection::BackdropPart(_)) {
+            if ui.button("Select the whole background").clicked() {
+                self.selected = Selection::Backdrop;
+            }
+        } else {
+            theme::muted(ui, "Drag the picture to move it. Furniture and other drawings in it can be dragged on their own.");
+            if ui.button("Change background…").clicked() {
+                self.tray = TrayTab::Backgrounds;
+                self.search.clear();
+                self.selected = Selection::None;
+            }
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn bubble_fields(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(b) = self.scene_mut().bubbles.iter_mut().find(|b| b.id == id) else {
+            return;
+        };
+        let mut changed = ui
+            .add(
+                egui::TextEdit::multiline(&mut b.text)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Type the words here"),
+            )
+            .changed();
+        fields(ui, "bubble", |ui| {
+            ui.label("Style");
+            egui::ComboBox::from_id_salt("bubble_kind")
+                .selected_text(bubble_kind_name(b.kind))
+                .show_ui(ui, |ui| {
+                    for k in BUBBLES {
+                        if ui.selectable_label(b.kind == k, bubble_kind_name(k)).clicked() {
+                            b.kind = k;
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+            changed |= number(ui, "Text size", &mut b.font_size, 0.5, 6.0..=96.0, "");
+            for (name, color, plain) in [
+                ("Text colour", &mut b.text_color, Color32::BLACK),
+                ("Fill", &mut b.color, Color32::WHITE),
+                ("Outline", &mut b.outline, Color32::BLACK),
+            ] {
+                ui.label(name);
+                let mut c = theme::color32(color, plain);
+                if ui.color_edit_button_srgba(&mut c).changed() {
+                    *color = theme::hex(c);
+                    changed = true;
+                }
+                ui.end_row();
+            }
+            changed |= number(ui, "X", &mut b.x, 1.0, ANYWHERE, "");
+            changed |= number(ui, "Y", &mut b.y, 1.0, ANYWHERE, "");
+            changed |= number(ui, "Width", &mut b.w, 1.0, 40.0..=2000.0, "");
+            changed |= number(ui, "Height", &mut b.h, 1.0, 32.0..=2000.0, "");
+            changed |= number(ui, "Tail X", &mut b.tail_x, 1.0, ANYWHERE, "");
+            changed |= number(ui, "Tail Y", &mut b.tail_y, 1.0, ANYWHERE, "");
+            changed |= number(ui, "Appears at", &mut b.start, 0.05, TIME, " s");
+            changed |= number(ui, "Length", &mut b.duration, 0.05, FRAME..=600.0, " s");
+        });
+        changed |= ui.checkbox(&mut b.hidden, "Hidden").changed();
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn effect_fields(&mut self, ui: &mut egui::Ui, id: &str) {
+        let length = self.scene().duration;
+        let Some(e) = self.scene_mut().effects.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        let mut changed = false;
+        let drawn = e.scripted().is_none();
+        fields(ui, "effect", |ui| {
+            changed |= timing(ui, &mut e.start, &mut e.duration, length);
+            if drawn {
+                changed |= number(ui, "X", &mut e.x, 1.0, ANYWHERE, "");
+                changed |= number(ui, "Y", &mut e.y, 1.0, ANYWHERE, "");
+                ui.label("Size");
+                changed |= ui.add(slider(&mut e.scale, 0.1..=4.0)).changed();
+                ui.end_row();
+                ui.label("Rotation");
+                changed |= ui.add(slider(&mut e.rotation, -180.0..=180.0).suffix("°")).changed();
+                ui.end_row();
+                ui.label("Opacity");
+                changed |= ui.add(slider(&mut e.opacity, 0.0..=1.0)).changed();
+                ui.end_row();
+            }
+        });
+        changed |= ui.checkbox(&mut e.hidden, "Hidden").changed();
+        if !drawn {
+            theme::muted(
+                ui,
+                "This effect covers the whole screen. Shakes, flips and fades show when you \
+                 press play; the stage holds still while you edit.",
+            );
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn sound_fields(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some((s, n)) = edit::find_sound(&self.project, id) else {
+            return;
+        };
+        let sound = &mut self.project.scenes[s].sounds[n];
+        fields(ui, "sound", |ui| {
+            number(ui, "Starts at", &mut sound.start, 0.05, TIME, " s");
+            number(ui, "Length", &mut sound.duration, 0.05, 0.1..=3600.0, " s");
+            number(ui, "Fade in", &mut sound.fade_in, 0.05, 0.0..=60.0, " s");
+            number(ui, "Fade out", &mut sound.fade_out, 0.05, 0.0..=60.0, " s");
+            ui.label("Volume");
+            ui.add(slider(&mut sound.volume, 0.0..=2.0));
+            ui.end_row();
+        });
+        ui.checkbox(&mut sound.looped, "Repeat until it ends");
+        let sound = sound.clone();
+        let key = format!("clip:{id}");
+        let on = self.audition.is_playing(&key);
+        if ui.button(if on { "Stop" } else { "Listen" }).clicked() {
+            if on {
+                self.audition.stop();
+            } else {
+                let store = self.project_store();
+                let file = sound.file.as_deref();
+                let path = zapper_audio::AudioMixer::resolve_sound(&store, &self.catalog, &sound.asset_id, file);
+                match path {
+                    Some(p) => self.audition.play_file(&key, p, sound.volume, ui.ctx()),
+                    None => self.set_status(format!("The file for {} is missing.", sound.name)),
+                }
+            }
+        }
+        theme::muted(ui, "\"Starts at\" counts from the start of the scene the sound is in.");
+    }
+
+    // -- Scene and camera --------------------------------------------------
+
+    fn scene_fields(&mut self, ui: &mut egui::Ui) {
+        let count = self.project.scenes.len();
+        let i = self.scene_index;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            let name = &mut self.scene_mut().name;
+            ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+        });
+        fields(ui, "scene", |ui| {
+            let length = &mut self.scene_mut().duration;
+            changed |= number(ui, "Duration", length, 0.05, SHORTEST_SCENE..=240.0, " s");
+        });
+        if changed {
+            self.mark_dirty();
+        }
+        theme::section(ui, "Background");
+        let background = self.scene().background.clone();
+        if let Some(bg) = &background {
+            let catalog = self.catalog.clone();
+            let entry = catalog
+                .composites
+                .iter()
+                .chain(&catalog.backgrounds)
+                .find(|e| e.id == bg.asset_id);
+            if let Some(texture) = entry.and_then(|e| self.background_thumb(e)) {
+                let size = texture.size_vec2();
+                ui.add(egui::Image::new((texture.id(), size * (180.0 / size.x))));
+            }
+            ui.label(&bg.name);
+        } else {
+            theme::muted(ui, "None");
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Change…").clicked() {
+                self.tray = TrayTab::Backgrounds;
+                self.search.clear();
+                self.selected = Selection::None;
+            }
+            if background.is_some() && ui.button("Remove").clicked() {
+                self.scene_mut().set_background(None, 0);
+                self.mark_dirty();
+            }
+        });
+        theme::section(ui, "Camera");
+        if ui.button("Camera settings…").clicked() {
+            self.selected = Selection::Camera(0);
+        }
+        theme::section(ui, "Scene");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Duplicate").clicked() {
+                self.duplicate_scene(i);
+            }
+            if ui.add_enabled(i > 0, egui::Button::new("Move earlier")).clicked() {
+                self.move_scene(i, i - 1);
+            }
+            if ui.add_enabled(i + 1 < count, egui::Button::new("Move later")).clicked() {
+                self.move_scene(i, i + 1);
+            }
+            let delete = egui::Button::new(RichText::new("Delete").color(DANGER));
+            if ui.add_enabled(count > 1, delete).clicked() {
+                self.delete_scene(i);
+            }
+        });
+        // Effects without artwork cannot be clicked on the stage.
+        let effects: Vec<(String, String)> = self
+            .scene()
+            .effects
+            .iter()
+            .map(|e| (e.id.clone(), e.scripted().map_or(e.name.clone(), |s| s.name().into())))
+            .collect();
+        if !effects.is_empty() {
+            theme::section(ui, "Effects in this scene");
+            for (id, name) in effects {
+                if ui.button(name).clicked() {
+                    self.selected = Selection::Effect(id);
+                }
+            }
+        }
+    }
+
+    fn camera_fields(&mut self, ui: &mut egui::Ui, current: usize) {
+        let length = self.scene().duration;
+        let mut shots = edit::shots(&self.scene().camera);
+        let count = shots.len();
+        let mut changed = false;
+        let mut remove = None;
+        for (i, shot) in shots.iter_mut().enumerate() {
+            let name = match i {
+                0 if count == 1 => "The camera shows".to_string(),
+                0 => "From".to_string(),
+                i if i + 1 == count => "To".to_string(),
+                i => format!("Shot {}", i + 1),
+            };
+            ui.horizontal(|ui| {
+                let text = RichText::new(name).strong();
+                if ui.selectable_label(current == i, text).clicked() {
+                    self.selected = Selection::Camera(i);
+                }
+                if count > 1 && icons::sized_button(ui, Icon::Trash, true, "Remove this shot", 22.0).clicked() {
+                    remove = Some(i);
+                }
+            });
+            fields(ui, &format!("shot{i}"), |ui| {
+                if count > 1 {
+                    changed |= number(ui, "At", &mut shot.time, 0.05, TIME, " s");
+                }
+                ui.label("Zoom");
+                changed |= ui.add(slider(&mut shot.zoom, 0.5..=8.0)).changed();
+                ui.end_row();
+                ui.label("Rotation");
+                changed |= ui.add(slider(&mut shot.rotation, -45.0..=45.0).suffix("°")).changed();
+                ui.end_row();
+                changed |= number(ui, "Pan X", &mut shot.x, 1.0, ANYWHERE, "");
+                changed |= number(ui, "Pan Y", &mut shot.y, 1.0, ANYWHERE, "");
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove {
+            shots.remove(i);
+            self.selected = Selection::Camera(i.saturating_sub(1));
+            changed = true;
+        }
+        let tip = "Move the camera to another shot during the scene";
+        if ui.add(theme::teal_button("ADD CAMERA MOVE")).on_hover_text(tip).clicked() {
+            let last = shots[shots.len() - 1];
+            let time = if count == 1 { length.min(1.0) } else { length.max(last.time + FRAME) };
+            shots.push(CameraKey { time, zoom: last.zoom * 1.4, ..last });
+            self.selected = Selection::Camera(shots.len() - 1);
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            let on = self.through_camera;
+            if ui.selectable_label(on, "Look through the camera").clicked() {
+                self.through_camera = !on;
+                self.mark_dirty();
+            }
+            let moved = edit::has_camera(&self.scene().camera);
+            if ui.add_enabled(moved, egui::Button::new("Reset")).clicked() {
+                shots = Vec::new();
+                self.selected = Selection::Camera(0);
+                changed = true;
+            }
+        });
+        theme::muted(ui, "Drag the frame on the stage to move the camera, or its corners to zoom.");
+        if changed {
+            edit::set_shots(&mut self.scene_mut().camera, shots);
+            self.mark_dirty();
+        }
+    }
+
+    pub(crate) fn selection_exists(&self) -> bool {
+        let scene: &Scene = self.scene();
+        match &self.selected {
+            Selection::None => false,
+            Selection::Scene => true,
+            Selection::Backdrop => scene.background.is_some(),
+            Selection::BackdropPart(depth) => scene
+                .background
+                .as_ref()
+                .is_some_and(|b| !b.parts.get(depth).is_some_and(|p| p.removed)),
+            Selection::Camera(i) => *i < edit::shots(&scene.camera).len(),
+            Selection::Actor(id) => scene.actor(id).is_some(),
+            Selection::Prop(id) => scene.props.iter().any(|p| p.id == *id),
+            Selection::Bubble(id) => scene.bubbles.iter().any(|b| b.id == *id),
+            Selection::Effect(id) => scene.effects.iter().any(|e| e.id == *id),
+            Selection::Sound(id) => edit::find_sound(&self.project, id).is_some(),
+        }
+    }
+}
+
+fn standing(time: f32) -> ActionCue {
+    ActionCue {
+        time,
+        action_id: "stand".into(),
+        facial_id: None,
+        looped: true,
+        phase: 0.0,
+    }
+}
+
+fn group_title(group: &str) -> String {
+    if group.is_empty() {
+        return "Actions".into();
+    }
+    let mut letters = group.chars();
+    let first = letters.next().expect("not empty");
+    first.to_uppercase().chain(letters).collect()
+}
+
+fn same_place(a: &MotionPoint, b: &MotionPoint) -> bool {
+    MotionPoint { t: b.t, ..*a } == *b
+}
+
+fn motion_card(ui: &mut egui::Ui, name: &str, id: usize, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::default()
+        .fill(theme::CARD)
+        .corner_radius(4)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(name).color(TEXT).strong());
+            fields(ui, &format!("motion{id}"), add);
+        });
+}

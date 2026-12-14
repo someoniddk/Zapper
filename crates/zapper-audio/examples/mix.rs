@@ -34,6 +34,7 @@ fn main() {
         rotation: 0.0,
         flip: false,
         opacity: 1.0,
+        stretch: 1.0,
         layer: 1,
         start: 0.0,
         duration: 0.0,
@@ -42,6 +43,7 @@ fn main() {
         hidden: false,
         anchor: zapper_core::ActorAnchor::Feet,
         motion: None,
+        look_at_camera: false,
     };
     actor.speech.push(SpeechCue {
         time: 1.0,
@@ -53,6 +55,7 @@ fn main() {
         audio_file: None,
         estimate: false,
         show_bubble: true,
+        volume: 1.0,
     });
     scene.actors.push(actor);
     project.scenes = vec![scene];

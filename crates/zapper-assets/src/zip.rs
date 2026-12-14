@@ -67,10 +67,9 @@ impl ZipArchive {
             if name_end > data.len() {
                 anyhow::bail!("ZIP entry name runs past the archive");
             }
-            let name = String::from_utf8_lossy(&data[name_start..name_end])
-                .trim_end_matches('/')
-                .to_string();
-            if !name.is_empty() {
+            let name = String::from_utf8_lossy(&data[name_start..name_end]).replace('\\', "/");
+            // Names ending in a slash are folders, not files.
+            if !name.is_empty() && !name.ends_with('/') {
                 entries.push(ZipEntry {
                     name,
                     method,
@@ -80,6 +79,21 @@ impl ZipArchive {
                 });
             }
             pos = name_end + extra_len + comment_len;
+        }
+        // A movie that was unzipped and zipped again usually sits in a folder.
+        if !entries.iter().any(|e| e.name == "movie.xml") {
+            let folder = entries
+                .iter()
+                .filter_map(|e| e.name.strip_suffix("movie.xml"))
+                .find(|p| p.ends_with('/'))
+                .map(str::to_string);
+            if let Some(folder) = folder {
+                for e in &mut entries {
+                    if let Some(rest) = e.name.strip_prefix(&folder) {
+                        e.name = rest.to_string();
+                    }
+                }
+            }
         }
         Ok(Self { data, entries })
     }
@@ -120,7 +134,7 @@ impl ZipArchive {
         match entry.method {
             0 => Ok(raw.to_vec()),
             8 => {
-                let mut out = Vec::with_capacity(entry.uncompressed_size);
+                let mut out = Vec::with_capacity(entry.uncompressed_size.min(16 << 20));
                 DeflateDecoder::new(raw)
                     .read_to_end(&mut out)
                     .with_context(|| format!("deflating {}", entry.name))?;

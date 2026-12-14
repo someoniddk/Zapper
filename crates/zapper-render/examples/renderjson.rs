@@ -23,6 +23,7 @@ fn main() {
     };
     let text = std::fs::read_to_string(json).expect("read project");
     let mut project: Project = serde_json::from_str(&text).expect("parse project");
+    project.upgrade();
     let cam_override = std::env::var("ZAPPER_CAMERA").ok().and_then(|s| {
         let mut it = s.split(',');
         let x = it.next()?.trim().parse().ok()?;

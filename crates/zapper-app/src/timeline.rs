@@ -1,622 +1,912 @@
-//! The video maker timeline: scene strip, ruler and draggable object bars.
-//!
-//! The timeline edits the current scene in scene-local time. Objects with a
-//! duration of `0` run to the end of the scene, matching the editor's model.
+//! The timeline: the whole movie with its scenes, voices and sounds, all to
+//! the same scale. The objects of the open scene can be listed underneath.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2,
+    self, Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureHandle, Vec2,
 };
-use zapper_core::format_time;
+use zapper_audio::AudioMixer;
+use zapper_core::Project;
 
-use crate::app::{Selection, ZapperApp};
-use crate::theme::{self, ACCENT, CARD, CYAN, MUTED, PANEL_ALT, TEXT};
+use crate::app::{bubble_kind_name, truncate, Selection, ZapperApp};
+use crate::edit::{self, FRAME, SHORTEST_SCENE};
+use crate::icons::{self, Icon};
+use crate::stage_ui::AddScene;
+use crate::theme::{self, CARD, MUTED, PANEL, PANEL_ALT, TEAL, TEAL_LIGHT, TEXT};
+use crate::thumbs::Source;
+use crate::waves::{WaveSource, RATE};
 
-const RULER_H: f32 = 24.0;
+const GUTTER: f32 = 46.0;
+const RULER_H: f32 = 22.0;
+const SCENE_H: f32 = 66.0;
+const VOICE_H: f32 = 26.0;
 const ROW_H: f32 = 24.0;
-const GUTTER: f32 = 152.0;
+/// Sound rows that are always there.
+const SOUND_ROWS: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum RowKind {
-    Actor,
-    Prop,
-    Effect,
-    Bubble,
-    Sound,
+pub(crate) const PANEL_HEIGHT: f32 =
+    RULER_H + SCENE_H + VOICE_H + ROW_H * (SOUND_ROWS + 1) as f32 + 16.0;
+
+const VOICE: Color32 = Color32::from_rgb(86, 140, 52);
+const SOUND: Color32 = Color32::from_rgb(48, 98, 160);
+
+/// Pictures of the scenes, redrawn shortly after a scene changes.
+#[derive(Default)]
+pub(crate) struct SceneCards {
+    /// What each scene looked like when last checked.
+    keys: Vec<String>,
+    checked: Option<Instant>,
+    /// The last finished picture of each scene, by scene id.
+    shown: HashMap<String, (String, TextureHandle)>,
 }
 
-impl RowKind {
-    fn color(self) -> Color32 {
-        match self {
-            RowKind::Actor => Color32::from_rgb(196, 126, 46),
-            RowKind::Prop => Color32::from_rgb(58, 140, 160),
-            RowKind::Effect => Color32::from_rgb(126, 96, 192),
-            RowKind::Bubble => Color32::from_rgb(74, 118, 176),
-            RowKind::Sound => Color32::from_rgb(76, 152, 104),
-        }
-    }
+/// A drag on the timeline, with the value it started from.
+pub(crate) struct Grabbed {
+    id: egui::Id,
+    value: f32,
+    x: f32,
+}
 
-    fn selection(self, id: String) -> Selection {
-        match self {
-            RowKind::Actor => Selection::Actor(id),
-            RowKind::Prop => Selection::Prop(id),
-            RowKind::Effect => Selection::Effect(id),
-            RowKind::Bubble => Selection::Bubble(id),
-            RowKind::Sound => Selection::None,
+/// Where the timeline is in the window.
+#[derive(Clone, Copy)]
+pub(crate) struct Lanes {
+    rect: Rect,
+    left: f32,
+    zoom: f32,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Self {
+            rect: Rect::NOTHING,
+            left: 0.0,
+            zoom: 1.0,
         }
     }
 }
 
-struct Row {
-    kind: RowKind,
-    id: String,
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Body,
+    End,
+}
+
+/// A bar of an object in the open scene.
+struct ObjectBar {
+    what: Selection,
     name: String,
     start: f32,
     duration: f32,
-    hidden: bool,
-    cues: Vec<f32>,
-    speech: Vec<f32>,
+    color: Color32,
+}
+
+#[cfg(test)]
+pub(crate) fn object_bar_id(what: &Selection) -> egui::Id {
+    bar_id("object", &format!("{what:?}"))
+}
+
+pub(crate) fn bar_id(kind: &str, id: &str) -> egui::Id {
+    egui::Id::new(("timeline", kind, id))
 }
 
 impl ZapperApp {
-    fn timeline_rows(&self) -> Vec<Row> {
-        let scene = self.scene();
-        let mut rows = Vec::new();
-        for a in &scene.actors {
-            rows.push(Row {
-                kind: RowKind::Actor,
-                id: a.id.clone(),
-                name: a.name.clone(),
-                start: a.start,
-                duration: a.duration,
-                hidden: a.hidden,
-                cues: a.cues.iter().map(|c| c.time).collect(),
-                speech: a.speech.iter().map(|s| s.time).collect(),
-            });
-        }
-        for p in &scene.props {
-            rows.push(Row {
-                kind: RowKind::Prop,
-                id: p.id.clone(),
-                name: p.name.clone(),
-                start: p.start,
-                duration: p.duration,
-                hidden: p.hidden,
-                cues: Vec::new(),
-                speech: Vec::new(),
-            });
-        }
-        for e in &scene.effects {
-            rows.push(Row {
-                kind: RowKind::Effect,
-                id: e.id.clone(),
-                name: e.name.clone(),
-                start: e.start,
-                duration: e.duration,
-                hidden: e.hidden,
-                cues: Vec::new(),
-                speech: Vec::new(),
-            });
-        }
-        for b in &scene.bubbles {
-            rows.push(Row {
-                kind: RowKind::Bubble,
-                id: b.id.clone(),
-                name: truncate(&b.text.replace('\n', " "), 22),
-                start: b.start,
-                duration: b.duration,
-                hidden: b.hidden,
-                cues: Vec::new(),
-                speech: Vec::new(),
-            });
-        }
-        for s in &scene.sounds {
-            rows.push(Row {
-                kind: RowKind::Sound,
-                id: s.id.clone(),
-                name: s.name.clone(),
-                start: s.start,
-                duration: s.duration,
-                hidden: false,
-                cues: Vec::new(),
-                speech: Vec::new(),
-            });
-        }
-        rows
+    /// The moment under a point of the window, if it is on the timeline.
+    pub(crate) fn timeline_time_at(&self, pos: Pos2) -> Option<f32> {
+        let l = self.lanes;
+        (l.rect.contains(pos) && pos.x >= l.rect.left() + GUTTER)
+            .then(|| edit::snapped(((pos.x - l.left) / l.zoom).max(0.0)))
     }
 
-    fn set_object_start(&mut self, kind: RowKind, id: &str, start: f32) {
-        let scene = self.scene_mut();
-        match kind {
-            RowKind::Actor => {
-                if let Some(o) = scene.actor_mut(id) {
-                    o.start = start;
-                }
-            }
-            RowKind::Prop => {
-                if let Some(o) = scene.props.iter_mut().find(|o| o.id == id) {
-                    o.start = start;
-                }
-            }
-            RowKind::Effect => {
-                if let Some(o) = scene.effects.iter_mut().find(|o| o.id == id) {
-                    o.start = start;
-                }
-            }
-            RowKind::Bubble => {
-                if let Some(o) = scene.bubbles.iter_mut().find(|o| o.id == id) {
-                    o.start = start;
-                }
-            }
-            RowKind::Sound => {
-                if let Some(o) = scene.sounds.iter_mut().find(|o| o.id == id) {
-                    o.start = start;
-                }
-            }
+    /// Draws at `value` plus however far the pointer dragged since the press.
+    fn dragged_value(&mut self, ui: &egui::Ui, r: &egui::Response, value: f32) -> Option<f32> {
+        let zoom = self.timeline_zoom;
+        let pointer = ui.input(|i| i.pointer.latest_pos())?.x;
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            let x = ui.input(|i| i.pointer.press_origin()).map_or(pointer, |p| p.x);
+            self.grabbed = Some(Grabbed { id: r.id, value, x });
         }
-        self.mark_dirty();
+        let grabbed = self.grabbed.as_ref().filter(|g| g.id == r.id)?;
+        let now = grabbed.value + (pointer - grabbed.x) / zoom;
+        if r.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+            self.grabbed = None;
+        }
+        Some(edit::snapped(now))
     }
 
-    fn set_object_duration(&mut self, kind: RowKind, id: &str, duration: f32) {
-        let scene = self.scene_mut();
-        match kind {
-            RowKind::Actor => {
-                if let Some(o) = scene.actor_mut(id) {
-                    o.duration = duration;
-                }
-            }
-            RowKind::Prop => {
-                if let Some(o) = scene.props.iter_mut().find(|o| o.id == id) {
-                    o.duration = duration;
-                }
-            }
-            RowKind::Effect => {
-                if let Some(o) = scene.effects.iter_mut().find(|o| o.id == id) {
-                    o.duration = duration;
-                }
-            }
-            RowKind::Bubble => {
-                if let Some(o) = scene.bubbles.iter_mut().find(|o| o.id == id) {
-                    o.duration = duration;
-                }
-            }
-            RowKind::Sound => {
-                if let Some(o) = scene.sounds.iter_mut().find(|o| o.id == id) {
-                    o.duration = duration;
-                }
+    pub(crate) fn timeline_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let total = self.duration();
+        let full = ui.available_rect_before_wrap();
+        // An imported movie can be minutes long; leave room to add to it.
+        let zoom = self.timeline_zoom;
+        let sounds = self.sound_rows();
+        let objects = self.object_bars();
+        let sound_rows = sounds.iter().map(|s| s.row + 1).max().unwrap_or(0).max(SOUND_ROWS);
+        let width = (total * zoom + SCENE_H * 2.5).max(full.width() - GUTTER);
+        let height = (RULER_H + SCENE_H + VOICE_H + ROW_H * (sound_rows + objects.len()) as f32)
+            .max(full.height() - 12.0);
+
+        let follow = self.playing && self.play_clock.is_some();
+        let mut area = egui::ScrollArea::both()
+            .id_salt("timeline")
+            .auto_shrink([false, false]);
+        if follow {
+            // Keep the playhead in sight.
+            let x = self.time * zoom;
+            let shown = full.width() - GUTTER - 60.0;
+            let from = (self.lanes.rect.left() + GUTTER - self.lanes.left).max(0.0);
+            if x < from || x > from + shown {
+                area = area.horizontal_scroll_offset((x - 40.0).max(0.0));
             }
         }
-        self.mark_dirty();
-    }
+        area.show(ui, |ui| {
+            let (content, _) =
+                ui.allocate_exact_size(Vec2::new(GUTTER + width, height), Sense::hover());
+            let clip = ui.clip_rect();
+            let left = content.left() + GUTTER;
+            self.lanes = Lanes {
+                rect: clip,
+                left,
+                zoom,
+            };
+            let lanes_clip = clip.with_min_x(clip.left() + GUTTER);
+            let y_scene = content.top() + RULER_H;
+            let y_voice = y_scene + SCENE_H;
+            let y_sound = y_voice + VOICE_H;
+            let y_object = y_sound + ROW_H * sound_rows as f32;
 
-    pub(crate) fn timeline_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        let scene_count = self.project.scenes.len();
-        let scene_index = self.scene_index.min(scene_count.saturating_sub(1));
-        let scene_start = self.project.scene_start(scene_index);
-        let scene_duration = self
-            .project
-            .scenes
-            .get(scene_index)
-            .map(|s| s.duration.max(1.0))
-            .unwrap_or(1.0);
-        let local_time = (self.time - scene_start).clamp(0.0, scene_duration);
+            let painter = ui.painter().clone();
+            painter.rect_filled(clip, 0.0, PANEL);
+            let mut rows = vec![(y_scene, SCENE_H), (y_voice, VOICE_H)];
+            rows.extend((0..sound_rows).map(|i| (y_sound + ROW_H * i as f32, ROW_H)));
+            rows.extend((0..objects.len()).map(|i| (y_object + ROW_H * i as f32, ROW_H)));
+            for (y, h) in &rows {
+                let row = Rect::from_min_max(
+                    egui::pos2(clip.left(), *y),
+                    egui::pos2(clip.right(), y + h - 1.0),
+                );
+                painter.rect_filled(row, 0.0, Color32::from_rgb(20, 25, 37));
+            }
 
-        // -- Toolbar -------------------------------------------------------
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("TIMELINE").size(12.0).color(MUTED).strong());
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "{} / {}",
-                    format_time(local_time),
-                    format_time(scene_duration)
-                ))
-                .monospace()
-                .color(TEXT)
-                .size(12.0),
+            // Clicking anything empty moves the playhead. Bars come later, so
+            // they are on top and keep their own clicks.
+            let lanes = Rect::from_min_max(
+                egui::pos2(lanes_clip.left(), content.top()),
+                egui::pos2(clip.right(), content.bottom()),
             );
-            ui.separator();
-            ui.label(RichText::new("Zoom").size(11.0).color(MUTED));
+            let scrub = ui.interact(lanes, bar_id("scrub", ""), Sense::click_and_drag());
+            if scrub.clicked() || scrub.dragged_by(egui::PointerButton::Primary) {
+                if let Some(pos) = scrub.interact_pointer_pos() {
+                    let time = ((pos.x - left) / zoom).clamp(0.0, (total - FRAME * 0.5).max(0.0));
+                    if scrub.clicked() && pos.y > y_scene {
+                        self.selected = Selection::None;
+                    }
+                    self.scrub_to(time);
+                }
+            }
+
+            ui.scope(|ui| {
+                ui.set_clip_rect(lanes_clip);
+                let painter = ui.painter().clone();
+                self.ruler(&painter, content.top(), left, lanes_clip);
+                self.scene_tiles(ui, left, y_scene, lanes_clip);
+                self.voice_bars(ui, left, y_voice, lanes_clip);
+                self.sound_bars(ui, left, y_sound, lanes_clip, &sounds);
+                self.object_rows(ui, left, y_object, &objects);
+                let x = left + self.time * zoom;
+                let line = [egui::pos2(x, content.top()), egui::pos2(x, content.bottom())];
+                painter.line_segment(line, Stroke::new(1.5_f32, theme::ACCENT));
+                let top = egui::pos2(x, content.top());
+                let head = [(-6.0, 0.0), (6.0, 0.0), (6.0, 8.0), (0.0, 14.0), (-6.0, 8.0)];
+                painter.add(egui::Shape::convex_polygon(
+                    head.iter().map(|(dx, dy)| top + Vec2::new(*dx, *dy)).collect(),
+                    theme::ACCENT,
+                    Stroke::NONE,
+                ));
+            });
+
+            // The icons stay put while the lanes scroll.
+            let gutter = clip.with_max_x(clip.left() + GUTTER);
+            painter.rect_filled(gutter, 0.0, PANEL_ALT);
+            let icon = |icon: Icon, y: f32, h: f32| {
+                let center = egui::pos2(gutter.center().x, y + h * 0.5);
+                icons::paint(&painter, icon, Rect::from_center_size(center, Vec2::splat(15.0)), MUTED);
+            };
+            icon(Icon::Film, y_scene, SCENE_H);
+            icon(Icon::Mic, y_voice, VOICE_H);
+            for i in 0..sound_rows {
+                icon(Icon::Sound, y_sound + ROW_H * i as f32, ROW_H);
+            }
+            for (i, bar) in objects.iter().enumerate() {
+                let kind = match bar.what {
+                    Selection::Actor(_) => Icon::Character,
+                    Selection::Bubble(_) => Icon::Text,
+                    Selection::Effect(_) => Icon::Effect,
+                    _ => Icon::Prop,
+                };
+                icon(kind, y_object + ROW_H * i as f32, ROW_H);
+            }
+            let gear = Rect::from_min_size(gutter.min, Vec2::new(GUTTER, RULER_H));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(gear), |ui| self.timeline_menu(ui, full));
+        });
+    }
+
+    fn timeline_menu(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let menu = ui.menu_button("       ", |ui| {
+            ui.set_min_width(210.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("Zoom").color(MUTED));
             ui.add(
-                egui::Slider::new(&mut self.timeline_zoom, 24.0..=240.0)
+                egui::Slider::new(&mut self.timeline_zoom, 4.0..=240.0)
                     .logarithmic(true)
                     .show_value(false),
             );
-            if ui.small_button("Fit").clicked() {
-                let width = (ui.available_width() - GUTTER - 20.0).max(80.0);
-                self.timeline_zoom = (width / scene_duration).clamp(24.0, 240.0);
+            if ui.button("Show the whole video").clicked() {
+                let room = full.width() - GUTTER - SCENE_H * 1.6;
+                self.timeline_zoom = (room / self.duration()).clamp(4.0, 240.0);
+                ui.close_menu();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("+ Scene").clicked() {
-                    let n = self.project.scenes.len() + 1;
-                    self.project.scenes.push(zapper_core::Scene {
-                        name: format!("Scene {n}"),
-                        ..Default::default()
+            ui.separator();
+            ui.checkbox(&mut self.timeline_objects, "List every object of the scene");
+        });
+        let rect = menu.response.rect;
+        ui.painter().rect_filled(rect, 0.0, PANEL_ALT);
+        let gear = Rect::from_center_size(rect.center() - Vec2::new(5.0, 0.0), Vec2::splat(15.0));
+        icons::paint(ui.painter(), Icon::Gear, gear, TEXT);
+        let down = Rect::from_center_size(rect.center() + Vec2::new(10.0, 0.0), Vec2::splat(9.0));
+        icons::paint(ui.painter(), Icon::Down, down, MUTED);
+        menu.response.on_hover_text("Timeline options");
+    }
+
+    fn scrub_to(&mut self, time: f32) {
+        if (time - self.time).abs() < 0.0005 {
+            return;
+        }
+        let scene = self.project.scene_at(time).map_or(0, |(i, _)| i);
+        if scene != self.scene_index {
+            self.scene_index = scene;
+            self.selected = Selection::None;
+        }
+        self.seek(time);
+    }
+
+    fn ruler(&self, painter: &Painter, top: f32, left: f32, clip: Rect) {
+        let band = Rect::from_min_size(egui::pos2(clip.left(), top), Vec2::new(clip.width(), RULER_H));
+        painter.rect_filled(band, 0.0, PANEL_ALT);
+        let zoom = self.timeline_zoom;
+        let major = [1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0]
+            .into_iter()
+            .find(|s| s * zoom >= 60.0)
+            .unwrap_or(600.0);
+        let small = major / 5.0;
+        let first = (((clip.left() - left) / zoom / small).floor()).max(0.0) as usize;
+        let last = ((clip.right() - left) / zoom / small).ceil().max(0.0) as usize;
+        for i in first..=last {
+            let x = left + i as f32 * small * zoom;
+            let big = i % 5 == 0;
+            let height = if big { 8.0 } else { 4.0 };
+            let line = [egui::pos2(x, band.bottom() - height), egui::pos2(x, band.bottom())];
+            painter.line_segment(line, Stroke::new(1.0_f32, Color32::from_rgb(74, 86, 112)));
+            if big && i > 0 {
+                let t = i as f32 * small;
+                let text = if t >= 60.0 {
+                    crate::tray::clock(t)
+                } else {
+                    format!("{t:.0}s")
+                };
+                painter.text(
+                    egui::pos2(x, band.top() + 1.0),
+                    Align2::CENTER_TOP,
+                    text,
+                    FontId::proportional(10.5),
+                    MUTED,
+                );
+            }
+        }
+    }
+
+    // -- Scenes ------------------------------------------------------------
+
+    /// A picture of a scene. While a new one is drawn the last one stays.
+    fn scene_card(&mut self, index: usize) -> Option<TextureHandle> {
+        let id = self.project.scenes[index].id.clone();
+        let key = self.scene_cards.keys.get(index)?.clone();
+        if let Some((shown, texture)) = self.scene_cards.shown.get(&id) {
+            if *shown == key {
+                return Some(texture.clone());
+            }
+        }
+        let (store, catalog) = (self.project_store(), self.catalog.clone());
+        let project = &self.project;
+        let ready = self.thumbs.get(&key, || {
+            let one = Project {
+                scenes: vec![project.scenes[index].clone()],
+                ..project.clone()
+            };
+            Some(Source::Scene(Box::new(one), store, catalog))
+        });
+        if let Some(texture) = ready {
+            self.thumbs.forget(&key);
+            self.scene_cards.shown.insert(id, (key, texture.clone()));
+            return Some(texture);
+        }
+        self.scene_cards.shown.get(&id).map(|(_, t)| t.clone())
+    }
+
+    /// Notice scenes that changed, a few times a second at most.
+    fn check_scene_cards(&mut self, ctx: &egui::Context) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        const EVERY: Duration = Duration::from_millis(300);
+        let scenes = self.project.scenes.len();
+        let fresh = self.scene_cards.keys.len() == scenes
+            && self.scene_cards.checked.is_some_and(|t| t.elapsed() < EVERY);
+        if fresh {
+            // Look once more after the last change.
+            if ctx.input(|i| !i.events.is_empty()) {
+                ctx.request_repaint_after(EVERY);
+            }
+            return;
+        }
+        let mut cast = DefaultHasher::new();
+        serde_json::to_string(&self.project.cast).unwrap_or_default().hash(&mut cast);
+        (&self.project.theme_id, &self.project.assets_root).hash(&mut cast);
+        let cast = cast.finish();
+        self.scene_cards.keys = self
+            .project
+            .scenes
+            .iter()
+            .map(|s| {
+                let mut h = DefaultHasher::new();
+                let look = (&s.background, &s.camera, &s.actors, &s.props, &s.bubbles, &s.effects);
+                serde_json::to_string(&look).unwrap_or_default().hash(&mut h);
+                format!("scene:{cast:x}:{:016x}", h.finish())
+            })
+            .collect();
+        self.scene_cards.checked = Some(Instant::now());
+        let project = &self.project;
+        self.scene_cards
+            .shown
+            .retain(|id, _| project.scenes.iter().any(|s| s.id == *id));
+    }
+
+    fn scene_tiles(&mut self, ui: &mut egui::Ui, left: f32, top: f32, clip: Rect) {
+        self.check_scene_cards(ui.ctx());
+        let zoom = self.timeline_zoom;
+        let mut start = 0.0;
+        let mut resize = None;
+        let mut drop_at = None;
+        let count = self.project.scenes.len();
+        for i in 0..count {
+            let (id, duration) = {
+                let s = &self.project.scenes[i];
+                (s.id.clone(), s.duration)
+            };
+            let tile = Rect::from_min_size(
+                egui::pos2(left + start * zoom, top + 2.0),
+                Vec2::new((duration * zoom - 1.0).max(3.0), SCENE_H - 5.0),
+            );
+            start += duration;
+            if tile.right() < clip.left() || tile.left() > clip.right() {
+                continue;
+            }
+            let body = ui.interact(tile, bar_id("scene", &id), Sense::click_and_drag());
+            let edge = Rect::from_min_max(
+                egui::pos2((tile.right() - 7.0).max(tile.center().x), tile.top()),
+                tile.right_bottom() + Vec2::new(3.0, 0.0),
+            );
+            let end = ui.interact(edge, bar_id("scene_end", &id), Sense::drag());
+            let on = i == self.scene_index;
+            let painter = ui.painter().clone();
+            painter.rect_filled(tile, 2.0, CARD);
+            if let Some(texture) = self.scene_card(i) {
+                let size = texture.size_vec2();
+                let picture = Vec2::new(tile.height() * size.x / size.y, tile.height());
+                let inner = painter.with_clip_rect(tile.intersect(clip));
+                let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+                let center = if picture.x > tile.width() {
+                    tile.left_center() + Vec2::new(picture.x * 0.5, 0.0)
+                } else {
+                    // In sight even when a long scene is scrolled.
+                    let half = picture.x * 0.5;
+                    let seen = tile.intersect(clip).center().x;
+                    egui::pos2(seen.clamp(tile.left() + half, tile.right() - half), tile.center().y)
+                };
+                inner.image(texture.id(), Rect::from_center_size(center, picture), uv, Color32::WHITE);
+            }
+            let (color, width) = match (on, body.hovered()) {
+                (true, _) => (TEAL_LIGHT, 2.5_f32),
+                (_, true) => (theme::ACCENT, 1.5),
+                _ => (Color32::from_rgb(58, 68, 92), 1.0),
+            };
+            painter.rect_stroke(tile, 2.0, Stroke::new(width, color), StrokeKind::Inside);
+            if tile.width() > 15.0 {
+                let number = format!("{}", i + 1);
+                let badge = Vec2::new(8.0 + 6.5 * number.len() as f32, 14.0);
+                let badge = Rect::from_min_size(tile.min, badge);
+                painter.rect_filled(badge, 2.0, if on { TEAL } else { Color32::from_rgb(58, 68, 92) });
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    number,
+                    FontId::proportional(10.5),
+                    Color32::WHITE,
+                );
+            }
+            if end.hovered() || end.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                let grip = Rect::from_min_max(egui::pos2(tile.right() - 4.0, tile.top()), tile.max);
+                painter.rect_filled(grip, 1.0, TEAL_LIGHT);
+            }
+            if let Some(length) = self.dragged_value(ui, &end, duration) {
+                resize = Some((i, length.clamp(SHORTEST_SCENE, 240.0)));
+            }
+            if body.clicked() {
+                self.go_to_scene(i);
+            }
+            if body.double_clicked() {
+                self.selected = Selection::Scene;
+            }
+            if body.secondary_clicked() && !on {
+                self.go_to_scene(i);
+            }
+            if body.dragged_by(egui::PointerButton::Primary) || body.drag_stopped_by(egui::PointerButton::Primary) {
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    drop_at = Some((i, pos.x, body.drag_stopped()));
+                }
+            }
+            body.context_menu(|ui| self.scene_menu(ui, i));
+            if self.project.scenes.len() != count {
+                // The menu added or deleted a scene: the rest has moved.
+                ui.ctx().request_repaint();
+                return;
+            }
+            let name = self.project.scenes.get(i).map(|s| s.name.clone()).unwrap_or_default();
+            body.on_hover_text(format!("{name} · {duration:.2} s"));
+        }
+        // The classic green plus after the last scene.
+        let plus = Rect::from_min_size(
+            egui::pos2(left + start * zoom + 4.0, top + 2.0),
+            Vec2::new(SCENE_H, SCENE_H - 5.0),
+        );
+        let add = ui
+            .interact(plus, bar_id("add_scene", ""), Sense::click())
+            .on_hover_text("Add a scene");
+        ui.painter().rect_filled(plus, 2.0, PANEL_ALT);
+        let fill = if add.hovered() { TEAL_LIGHT } else { TEAL };
+        ui.painter().circle_filled(plus.center(), 15.0, fill);
+        let mark = Rect::from_center_size(plus.center(), Vec2::splat(17.0));
+        icons::paint(ui.painter(), Icon::Plus, mark, Color32::WHITE);
+        if add.clicked() {
+            self.add_scene(self.project.scenes.len() - 1, AddScene::Continue);
+        }
+        if let Some((from, x, dropped)) = drop_at {
+            // The gap closest to the pointer.
+            let mut gap = 0;
+            let mut at = left;
+            let mut edge = left;
+            for (i, s) in self.project.scenes.iter().enumerate() {
+                if x > at + s.duration * zoom * 0.5 {
+                    gap = i + 1;
+                    edge = at + s.duration * zoom;
+                }
+                at += s.duration * zoom;
+            }
+            let line = Rect::from_center_size(egui::pos2(edge, top + SCENE_H * 0.5), Vec2::new(4.0, SCENE_H));
+            ui.painter().rect_filled(line, 1.0, theme::ACCENT);
+            if dropped {
+                let to = if gap > from { gap - 1 } else { gap };
+                self.move_scene(from, to);
+            }
+        }
+        if let Some((i, length)) = resize {
+            if (self.project.scenes[i].duration - length).abs() > 0.001 {
+                self.project.scenes[i].duration = length;
+                self.scene_index = i;
+                self.seek(self.project.scene_start(i));
+            }
+        }
+    }
+
+    /// The classic right-click menu of a scene.
+    pub(crate) fn scene_menu(&mut self, ui: &mut egui::Ui, i: usize) {
+        ui.set_min_width(170.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let scenes = self.project.scenes.len();
+        if i >= scenes {
+            ui.close_menu();
+            return;
+        }
+        let scene_copied = matches!(self.clipboard, Some(edit::Copied::Scene(_)));
+        let item = |ui: &mut egui::Ui, name: &str, enabled: bool| {
+            let hit = ui
+                .add_enabled(enabled, egui::Button::new(name).frame(false).min_size(Vec2::new(160.0, 22.0)))
+                .clicked();
+            if hit {
+                ui.close_menu();
+            }
+            hit
+        };
+        if item(ui, "Copy", true) {
+            self.clipboard = Some(edit::Copied::Scene(Box::new(self.project.scenes[i].clone())));
+            ui.ctx().copy_text(crate::app::CLIP_TEXT.into());
+            self.set_status("Scene copied.");
+        }
+        if item(ui, "Insert Before", scene_copied) {
+            self.insert_copied_scene(i);
+        }
+        if item(ui, "Insert After", scene_copied) {
+            self.insert_copied_scene(i + 1);
+        }
+        if item(ui, "Delete", scenes > 1) {
+            self.delete_scene(i);
+            return;
+        }
+        if item(ui, "Clear", true) {
+            self.clear_scene(i);
+        }
+        ui.separator();
+        if item(ui, "Scene Settings", true) {
+            self.go_to_scene(i);
+            self.selected = Selection::Scene;
+        }
+        ui.menu_button("Duration", |ui| {
+            let mut pick = None;
+            for seconds in [1.0, 2.5, 5.0, 10.0, 20.0] {
+                if ui.button(format!("{seconds} s")).clicked() {
+                    pick = Some(seconds);
+                    ui.close_menu();
+                }
+            }
+            let last_word = speech_end(&self.project, i);
+            let fit = egui::Button::new("As long as the voices");
+            if ui.add_enabled(last_word > 0.0, fit).clicked() {
+                pick = Some((last_word / edit::SNAP).ceil() * edit::SNAP);
+                ui.close_menu();
+            }
+            if let Some(seconds) = pick {
+                self.project.scenes[i].duration = seconds.max(SHORTEST_SCENE);
+                self.go_to_scene(i);
+            }
+        });
+        if item(ui, "Preview from here", true) {
+            self.open_preview(self.project.scene_start(i));
+        }
+    }
+
+    // -- Voices and sounds -------------------------------------------------
+
+    fn voice_bars(&mut self, ui: &mut egui::Ui, left: f32, top: f32, clip: Rect) {
+        let zoom = self.timeline_zoom;
+        let mut moved = None;
+        let mut pick = None;
+        let mut start = 0.0;
+        for (s, scene) in self.project.scenes.clone().iter().enumerate() {
+            for actor in &scene.actors {
+                for (n, cue) in actor.speech.iter().enumerate() {
+                    let at = start + actor.start + cue.time;
+                    let bar = Rect::from_min_size(
+                        egui::pos2(left + at * zoom, top + 2.0),
+                        Vec2::new((cue.duration * zoom).max(5.0), VOICE_H - 5.0),
+                    );
+                    if bar.right() < clip.left() || bar.left() > clip.right() {
+                        continue;
+                    }
+                    let id = bar_id("voice", &format!("{}:{}:{n}", scene.id, actor.id));
+                    let r = ui.interact(bar, id, Sense::click_and_drag());
+                    let on = s == self.scene_index && self.selected == Selection::Actor(actor.id.clone());
+                    let wave = self.waves.get(&cue.voice_key(), || {
+                        Some(match &cue.audio_file {
+                            Some(file) => WaveSource::File(file.into()),
+                            None => WaveSource::Speech(Box::new(cue.clone())),
+                        })
                     });
-                    self.scene_index = self.project.scenes.len() - 1;
-                    self.time = self.project.scene_start(self.scene_index);
-                    self.stage_dirty = true;
-                }
-                theme::muted(ui, format!("{} tracks", self.timeline_rows().len()));
-            });
-        });
-
-        // -- Scene strip ---------------------------------------------------
-        ui.horizontal_wrapped(|ui| {
-            for i in 0..scene_count {
-                let selected = i == scene_index;
-                let name = self.project.scenes[i].name.clone();
-                let duration = self.project.scenes[i].duration;
-                let label = if name.is_empty() {
-                    format!("Scene {}", i + 1)
-                } else {
-                    name
-                };
-                let text = RichText::new(format!("{label} · {duration:.1}s")).size(11.0);
-                if ui
-                    .add(
-                        egui::Button::new(text)
-                            .fill(if selected { ACCENT } else { CARD })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if selected {
-                                    ACCENT
-                                } else {
-                                    Color32::from_rgb(52, 60, 78)
-                                },
-                            ))
-                            .corner_radius(5),
-                    )
-                    .clicked()
-                {
-                    self.scene_index = i;
-                    self.time = self.project.scene_start(i);
-                    self.stage_dirty = true;
+                    let wave = wave.as_deref().map(|w| (w.as_slice(), false));
+                    paint_bar(&ui.painter().with_clip_rect(clip), bar, VOICE, on, &cue.text, wave, zoom);
+                    if r.clicked() {
+                        pick = Some((s, actor.id.clone()));
+                    }
+                    if let Some(time) = self.dragged_value(ui, &r, cue.time) {
+                        moved = Some((s, actor.id.clone(), n, time.max(0.0)));
+                    }
+                    r.on_hover_text(format!("{}: {}", actor.name, cue.text));
                 }
             }
-        });
-        ui.add_space(2.0);
+            start += scene.duration;
+        }
+        if let Some((s, id)) = pick {
+            self.go_to_scene(s);
+            self.selected = Selection::Actor(id);
+            self.panel_tab = crate::app::PanelTab::Voice;
+        }
+        if let Some((s, id, n, time)) = moved {
+            if let Some(cue) = self.project.scenes[s].actor_mut(&id).and_then(|a| a.speech.get_mut(n)) {
+                cue.time = time;
+            }
+            self.mark_dirty();
+        }
+    }
 
-        let rows = self.timeline_rows();
-        let pps = self.timeline_zoom.max(8.0);
-        let lane_w = (scene_duration * pps).max(160.0);
-        let content_w = (GUTTER + lane_w + 24.0).max(ui.available_width());
-        let content_h = (RULER_H + rows.len() as f32 * ROW_H + 10.0)
-            .max(ui.available_height())
-            .max(72.0);
+    /// Every sound of the movie with the row it fits in.
+    fn sound_rows(&self) -> Vec<SoundBar> {
+        let mut out: Vec<SoundBar> = Vec::new();
+        let mut start = 0.0;
+        for scene in &self.project.scenes {
+            for s in &scene.sounds {
+                out.push(SoundBar {
+                    id: s.id.clone(),
+                    start: start + s.start,
+                    duration: s.duration.max(FRAME),
+                    row: 0,
+                });
+            }
+            start += scene.duration;
+        }
+        assign_rows(&mut out);
+        out
+    }
 
-        let mut scrub_to: Option<f32> = None;
-        let mut select: Option<Selection> = None;
-        let mut move_to: Option<(RowKind, String, f32)> = None;
-        let mut resize_to: Option<(RowKind, String, f32)> = None;
-
-        egui::ScrollArea::both()
-            .id_salt("timeline_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let (content_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(content_w, content_h), Sense::hover());
-                let painter = ui.painter_at(content_rect);
-                let origin = content_rect.min;
-                let lane_left = origin.x + GUTTER;
-                let lane_right = lane_left + lane_w;
-                let lane_rect = Rect::from_min_max(
-                    egui::pos2(lane_left, origin.y),
-                    egui::pos2(lane_right, origin.y + content_h),
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(content_rect.min, egui::pos2(lane_left, content_rect.max.y)),
-                    0.0,
-                    Color32::from_rgb(22, 26, 35),
-                );
-                painter.rect_filled(lane_rect, 0.0, Color32::from_rgb(18, 21, 29));
-
-                // Ruler background.
-                let ruler_rect = Rect::from_min_max(
-                    egui::pos2(origin.x, origin.y),
-                    egui::pos2(content_rect.max.x, origin.y + RULER_H),
-                );
-                painter.rect_filled(ruler_rect, 0.0, PANEL_ALT);
-                painter.line_segment(
-                    [
-                        egui::pos2(origin.x, origin.y + RULER_H),
-                        egui::pos2(content_rect.max.x, origin.y + RULER_H),
-                    ],
-                    Stroke::new(1.0, Color32::from_rgb(52, 60, 78)),
-                );
-
-                // Ruler tick spacing adapts to zoom.
-                let major = if pps >= 150.0 {
-                    1.0
-                } else if pps >= 70.0 {
-                    2.0
-                } else if pps >= 34.0 {
-                    5.0
-                } else {
-                    10.0
-                };
-                let minor = major / (if pps >= 70.0 { 4.0 } else { 2.0 });
-                let mut t = 0.0;
-                while t <= scene_duration + 0.0001 {
-                    let x = lane_left + t * pps;
-                    if x > lane_right + 1.0 {
-                        break;
-                    }
-                    let is_major = (t / major).fract().abs() < 0.001
-                        || (major - (t / major).fract()).abs() < 0.001;
-                    painter.line_segment(
-                        [
-                            egui::pos2(x, origin.y + if is_major { 8.0 } else { 14.0 }),
-                            egui::pos2(x, origin.y + RULER_H),
-                        ],
-                        Stroke::new(1.0, if is_major { MUTED } else { Color32::from_rgb(70, 78, 96) }),
-                    );
-                    if is_major {
-                        painter.text(
-                            egui::pos2(x + 3.0, origin.y + 1.0),
-                            egui::Align2::LEFT_TOP,
-                            format_seconds(t),
-                            FontId::proportional(9.5),
-                            MUTED,
-                        );
-                    }
-                    t += minor;
+    fn sound_bars(&mut self, ui: &mut egui::Ui, left: f32, top: f32, clip: Rect, bars: &[SoundBar]) {
+        let zoom = self.timeline_zoom;
+        for bar in bars {
+            let Some((s, n)) = edit::find_sound(&self.project, &bar.id) else {
+                continue;
+            };
+            let sound = self.project.scenes[s].sounds[n].clone();
+            let rect = Rect::from_min_size(
+                egui::pos2(left + bar.start * zoom, top + bar.row as f32 * ROW_H + 2.0),
+                Vec2::new((bar.duration * zoom).max(6.0), ROW_H - 5.0),
+            );
+            if rect.right() < clip.left() || rect.left() > clip.right() {
+                continue;
+            }
+            let body = ui.interact(rect, bar_id("sound", &bar.id), Sense::click_and_drag());
+            let edge = rect.with_min_x((rect.right() - 6.0).max(rect.center().x));
+            let end = ui.interact(edge, bar_id("sound_end", &bar.id), Sense::drag());
+            let on = self.selected == Selection::Sound(bar.id.clone());
+            let key = format!("sound:{}:{}", sound.asset_id, sound.file.as_deref().unwrap_or(""));
+            let (store, catalog) = (self.project_store(), self.catalog.clone());
+            let wave = self.waves.get(&key, || {
+                let file = sound.file.as_deref();
+                AudioMixer::resolve_sound(&store, &catalog, &sound.asset_id, file).map(WaveSource::File)
+            });
+            let wave = wave.as_deref().map(|w| (w.as_slice(), sound.looped));
+            paint_bar(&ui.painter().with_clip_rect(clip), rect, SOUND, on, &sound.name, wave, zoom);
+            if body.clicked() {
+                self.selected = Selection::Sound(bar.id.clone());
+            }
+            if let Some(time) = self.dragged_value(ui, &body, bar.start) {
+                self.selected = Selection::Sound(bar.id.clone());
+                edit::move_sound(&mut self.project, &bar.id, time);
+            }
+            if end.hovered() || end.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if let Some(length) = self.dragged_value(ui, &end, sound.duration) {
+                if let Some((s, n)) = edit::find_sound(&self.project, &bar.id) {
+                    self.project.scenes[s].sounds[n].duration = length.max(6.0 * FRAME);
                 }
-
-                // Row backgrounds and labels.
-                for (i, row) in rows.iter().enumerate() {
-                    let y0 = origin.y + RULER_H + i as f32 * ROW_H;
-                    let row_rect = Rect::from_min_max(
-                        egui::pos2(origin.x, y0),
-                        egui::pos2(content_rect.max.x, y0 + ROW_H),
-                    );
-                    painter.rect_filled(
-                        row_rect,
-                        0.0,
-                        if i % 2 == 0 {
-                            Color32::from_rgb(24, 28, 38)
-                        } else {
-                            Color32::from_rgb(21, 25, 34)
-                        },
-                    );
-
-                    let label_rect = Rect::from_min_max(
-                        egui::pos2(origin.x, y0),
-                        egui::pos2(lane_left - 1.0, y0 + ROW_H),
-                    );
-                    let label_resp = ui.interact(
-                        label_rect,
-                        egui::Id::new(("tl_label", row.kind, &row.id)),
-                        Sense::click(),
-                    );
-                    if label_resp.clicked() {
-                        select = Some(row.kind.selection(row.id.clone()));
-                    }
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            egui::pos2(origin.x + 6.0, y0 + ROW_H * 0.5 - 3.0),
-                            egui::pos2(origin.x + 12.0, y0 + ROW_H * 0.5 + 3.0),
-                        ),
-                        2.0,
-                        row.kind.color(),
-                    );
-                    painter.text(
-                        egui::pos2(origin.x + 18.0, y0 + ROW_H * 0.5),
-                        egui::Align2::LEFT_CENTER,
-                        truncate(&row.name, 19),
-                        FontId::proportional(11.0),
-                        if row.hidden { MUTED } else { TEXT },
-                    );
-                }
-
-                // Object bars.
-                for (i, row) in rows.iter().enumerate() {
-                    let y0 = origin.y + RULER_H + i as f32 * ROW_H;
-                    let start = row.start.clamp(0.0, scene_duration);
-                    let duration = if row.duration > 0.0 {
-                        row.duration
-                    } else {
-                        (scene_duration - start).max(0.2)
-                    };
-                    let x0 = lane_left + start * pps;
-                    let x1 = (lane_left + (start + duration) * pps).min(lane_right);
-                    let bar_rect = Rect::from_min_max(
-                        egui::pos2(x0, y0 + 3.0),
-                        egui::pos2(x1.max(x0 + 12.0), y0 + ROW_H - 3.0),
-                    );
-                    let selected = match (&self.selected, row.kind) {
-                        (Selection::Actor(id), RowKind::Actor)
-                        | (Selection::Prop(id), RowKind::Prop)
-                        | (Selection::Effect(id), RowKind::Effect)
-                        | (Selection::Bubble(id), RowKind::Bubble) => id == &row.id,
-                        _ => false,
-                    };
-                    let fill = if row.hidden {
-                        Color32::from_rgb(54, 59, 70)
-                    } else if selected {
-                        row.kind.color()
-                    } else {
-                        row.kind.color().gamma_multiply(0.72)
-                    };
-                    painter.rect_filled(bar_rect, 3.0, fill);
-                    painter.rect_stroke(
-                        bar_rect,
-                        3.0,
-                        Stroke::new(
-                            if selected { 1.8 } else { 1.0 },
-                            if selected {
-                                Color32::WHITE
-                            } else {
-                                row.kind.color().gamma_multiply(1.35)
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    // Cue and speech markers on actor bars.
-                    if !row.cues.is_empty() || !row.speech.is_empty() {
-                        let mark_top = bar_rect.top();
-                        let mark_bottom = bar_rect.bottom();
-                        for (idx, cue) in row.cues.iter().enumerate() {
-                            let x = lane_left + cue * pps;
-                            if x >= bar_rect.left() && x <= bar_rect.right() {
-                                painter.line_segment(
-                                    [
-                                        egui::pos2(x, mark_top + 2.0),
-                                        egui::pos2(x, mark_bottom - 2.0),
-                                    ],
-                                    Stroke::new(
-                                        1.0,
-                                        if idx == 0 {
-                                            Color32::WHITE.gamma_multiply(0.6)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 90)
-                                        },
-                                    ),
-                                );
-                            }
-                        }
-                        for cue in &row.speech {
-                            let x = lane_left + cue * pps;
-                            if x >= bar_rect.left() && x <= bar_rect.right() {
-                                painter.circle_filled(
-                                    egui::pos2(x, mark_bottom - 3.0),
-                                    2.0,
-                                    CYAN,
-                                );
-                            }
-                        }
-                    }
-
-                    if bar_rect.width() > 34.0 {
-                        painter.text(
-                            egui::pos2(bar_rect.left() + 5.0, bar_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            truncate(&row.name, ((bar_rect.width() / 6.0) as usize).max(4)),
-                            FontId::proportional(10.5),
-                            Color32::from_rgb(16, 18, 24),
-                        );
-                    }
-
-                    let bar_resp = ui.interact(
-                        bar_rect,
-                        egui::Id::new(("tl_bar", row.kind, &row.id)),
-                        Sense::click_and_drag(),
-                    );
-                    if bar_resp.clicked() || bar_resp.drag_started() {
-                        select = Some(row.kind.selection(row.id.clone()));
-                    }
-                    let handle_rect = Rect::from_min_max(
-                        egui::pos2((bar_rect.right() - 6.0).max(bar_rect.left()), bar_rect.top()),
-                        bar_rect.right_bottom(),
-                    );
-                    let handle_resp = ui.interact(
-                        handle_rect,
-                        egui::Id::new(("tl_resize", row.kind, &row.id)),
-                        Sense::click_and_drag(),
-                    );
-                    if handle_resp.dragged() {
-                        let delta = handle_resp.drag_delta().x / pps;
-                        let max = (scene_duration - start).max(0.2);
-                        let new_duration = (duration + delta).clamp(0.2, max);
-                        resize_to = Some((row.kind, row.id.clone(), new_duration));
-                    } else if bar_resp.dragged() {
-                        let delta = bar_resp.drag_delta().x / pps;
-                        let max_start = (scene_duration - 0.2).max(0.0);
-                        let new_start = (start + delta).clamp(0.0, max_start);
-                        move_to = Some((row.kind, row.id.clone(), new_start));
-                    }
-                }
-
-                // Empty lanes still scrub on click.
-                let tracks_rect = Rect::from_min_max(
-                    egui::pos2(lane_left, origin.y + RULER_H),
-                    egui::pos2(lane_right, origin.y + content_h),
-                );
-                let tracks_resp = ui.interact(
-                    tracks_rect,
-                    egui::Id::new(("tl_tracks", self.scene_index)),
-                    Sense::click_and_drag(),
-                );
-                if tracks_resp.clicked() || tracks_resp.dragged() {
-                    if let Some(pos) = tracks_resp.interact_pointer_pos() {
-                        scrub_to = Some(((pos.x - lane_left) / pps).clamp(0.0, scene_duration));
-                    }
-                }
-
-                // Ruler scrub.
-                let ruler_resp = ui.interact(
-                    Rect::from_min_max(
-                        egui::pos2(lane_left, origin.y),
-                        egui::pos2(lane_right, origin.y + RULER_H),
-                    ),
-                    egui::Id::new("tl_ruler"),
-                    Sense::click_and_drag(),
-                );
-                if (ruler_resp.clicked() || ruler_resp.dragged())
-                    && tracks_resp.hovered() == false
-                {
-                    if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                        scrub_to = Some(((pos.x - lane_left) / pps).clamp(0.0, scene_duration));
-                    }
-                }
-
-                // Playhead.
-                let px = lane_left + local_time * pps;
-                painter.line_segment(
-                    [
-                        egui::pos2(px, origin.y + 2.0),
-                        egui::pos2(px, content_rect.max.y),
-                    ],
-                    Stroke::new(1.5, ACCENT),
-                );
-                let head = Rect::from_center_size(
-                    egui::pos2(px, origin.y + 5.0),
-                    Vec2::new(10.0, 9.0),
-                );
-                painter.rect_filled(head, 2.0, ACCENT);
-
-                if rows.is_empty() {
-                    painter.text(
-                        egui::pos2(lane_left + 16.0, origin.y + RULER_H + 20.0),
-                        egui::Align2::LEFT_TOP,
-                        "Add characters, props and sounds to see tracks here.",
-                        FontId::proportional(12.0),
-                        MUTED,
-                    );
+            }
+            let mut delete = false;
+            body.context_menu(|ui| {
+                if ui.button("Delete").clicked() {
+                    delete = true;
+                    ui.close_menu();
                 }
             });
-
-        if let Some(t) = scrub_to {
-            self.time = scene_start + t;
-            self.playing = false;
-            self.stage_dirty = true;
-        }
-        if let Some(sel) = select {
-            self.selected = sel;
-        }
-        if let Some((kind, id, start)) = move_to {
-            self.set_object_start(kind, &id, start);
-        }
-        if let Some((kind, id, duration)) = resize_to {
-            self.set_object_duration(kind, &id, duration);
+            if delete {
+                self.selected = Selection::Sound(bar.id.clone());
+                self.delete_selected();
+            }
+            body.on_hover_text(&sound.name);
         }
     }
-}
 
-fn format_seconds(t: f32) -> String {
-    if t >= 10.0 {
-        format!("{t:.0}s")
-    } else {
-        format!("{t:.1}s")
-    }
-}
+    // -- Objects of the open scene -----------------------------------------
 
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
-        out.push('…');
+    /// The selected object, or all of them if the user wants the list.
+    fn object_bars(&self) -> Vec<ObjectBar> {
+        let scene = self.scene();
+        let mut out = Vec::new();
+        let mut add = |what: Selection, name: String, start: f32, duration: f32, color: Color32| {
+            if self.timeline_objects || self.selected == what {
+                out.push(ObjectBar {
+                    what,
+                    name,
+                    start,
+                    duration,
+                    color,
+                });
+            }
+        };
+        for a in &scene.actors {
+            let color = Color32::from_rgb(150, 74, 62);
+            add(Selection::Actor(a.id.clone()), a.name.clone(), a.start, a.duration, color);
+        }
+        // The furniture of a background is part of it until it gets a time of
+        // its own.
+        let own = |p: &&zapper_core::PropObject| {
+            !p.attached || p.start > 0.0 || p.duration > 0.0 || p.motion.is_some()
+        };
+        for p in scene.props.iter().filter(own) {
+            let color = Color32::from_rgb(52, 118, 136);
+            add(Selection::Prop(p.id.clone()), p.name.clone(), p.start, p.duration, color);
+        }
+        for b in &scene.bubbles {
+            let text = b.text.replace('\n', " ");
+            let name = if text.is_empty() { bubble_kind_name(b.kind).to_string() } else { text };
+            let color = Color32::from_rgb(78, 104, 150);
+            add(Selection::Bubble(b.id.clone()), name, b.start, b.duration, color);
+        }
+        for e in &scene.effects {
+            let name = e.scripted().map_or(e.name.clone(), |s| s.name().to_string());
+            let color = Color32::from_rgb(112, 86, 168);
+            add(Selection::Effect(e.id.clone()), name, e.start, e.duration, color);
+        }
         out
+    }
+
+    fn object_rows(&mut self, ui: &mut egui::Ui, left: f32, top: f32, bars: &[ObjectBar]) {
+        let zoom = self.timeline_zoom;
+        let start = self.project.scene_start(self.scene_index);
+        let length = self.scene().duration;
+        let clip = ui.clip_rect();
+        for (i, bar) in bars.iter().enumerate() {
+            let duration = if bar.duration > 0.0 { bar.duration } else { (length - bar.start).max(0.2) };
+            let rect = Rect::from_min_size(
+                egui::pos2(left + (start + bar.start) * zoom, top + i as f32 * ROW_H + 2.0),
+                Vec2::new((duration * zoom).max(8.0), ROW_H - 5.0),
+            );
+            let key = format!("{:?}", bar.what);
+            let body = ui.interact(rect, bar_id("object", &key), Sense::click_and_drag());
+            let edge = rect.with_min_x((rect.right() - 6.0).max(rect.center().x));
+            let end = ui.interact(edge, bar_id("object_end", &key), Sense::drag());
+            let on = self.selected == bar.what;
+            paint_bar(&ui.painter().with_clip_rect(clip), rect, bar.color, on, &bar.name, None, zoom);
+            if body.clicked() {
+                self.selected = bar.what.clone();
+            }
+            if let Some(at) = self.dragged_value(ui, &body, bar.start) {
+                let at = at.clamp(0.0, (length - FRAME).max(0.0));
+                self.set_times(&bar.what, Part::Body, at);
+            }
+            if end.hovered() || end.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if let Some(time) = self.dragged_value(ui, &end, duration) {
+                self.set_times(&bar.what, Part::End, time.max(3.0 * FRAME));
+            }
+            body.on_hover_text(&bar.name);
+        }
+    }
+
+    fn set_times(&mut self, what: &Selection, part: Part, value: f32) {
+        let scene = self.scene_mut();
+        let times = match what {
+            Selection::Actor(id) => scene.actor_mut(id).map(|o| (&mut o.start, &mut o.duration)),
+            Selection::Prop(id) => {
+                let found = scene.props.iter_mut().find(|o| o.id == *id);
+                found.map(|o| (&mut o.start, &mut o.duration))
+            }
+            Selection::Bubble(id) => {
+                let found = scene.bubbles.iter_mut().find(|o| o.id == *id);
+                found.map(|o| (&mut o.start, &mut o.duration))
+            }
+            Selection::Effect(id) => {
+                let found = scene.effects.iter_mut().find(|o| o.id == *id);
+                found.map(|o| (&mut o.start, &mut o.duration))
+            }
+            _ => None,
+        };
+        if let Some((start, duration)) = times {
+            match part {
+                Part::Body => *start = value,
+                Part::End => *duration = value,
+            }
+        }
+        self.mark_dirty();
+    }
+}
+
+struct SoundBar {
+    id: String,
+    start: f32,
+    duration: f32,
+    row: usize,
+}
+
+/// Put every sound in the first row where nothing else plays.
+fn assign_rows(bars: &mut [SoundBar]) {
+    bars.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut ends: Vec<f32> = Vec::new();
+    for bar in bars {
+        let row = ends.iter().position(|end| *end <= bar.start + 0.001);
+        bar.row = row.unwrap_or(ends.len());
+        let end = bar.start + bar.duration;
+        match ends.get_mut(bar.row) {
+            Some(e) => *e = end,
+            None => ends.push(end),
+        }
+    }
+}
+
+/// When the last line of a scene ends, or 0 if nobody speaks.
+fn speech_end(project: &Project, scene: usize) -> f32 {
+    let actors = project.scenes[scene].actors.iter();
+    actors
+        .flat_map(|a| a.speech.iter().map(|s| a.start + s.time + s.duration))
+        .fold(0.0, f32::max)
+}
+
+/// A coloured bar with a name, and a waveform (and whether it repeats).
+fn paint_bar(
+    painter: &Painter,
+    rect: Rect,
+    color: Color32,
+    on: bool,
+    name: &str,
+    wave: Option<(&[f32], bool)>,
+    zoom: f32,
+) {
+    painter.rect_filled(rect, 2.0, color.gamma_multiply(if on { 1.0 } else { 0.75 }));
+    if let Some((wave, looped)) = wave.filter(|(w, _)| !w.is_empty()) {
+        let seen = rect.intersect(painter.clip_rect());
+        let light = Color32::from_white_alpha(105);
+        let mut x = seen.left().ceil();
+        while x < seen.right() {
+            // The loudest moment this column covers.
+            let at = |x: f32| ((x - rect.left()) / zoom * RATE) as usize;
+            let (from, to) = (at(x), at(x + 2.0).max(at(x) + 1));
+            let level = (from..to)
+                .filter_map(|i| if looped { wave.get(i % wave.len()) } else { wave.get(i) })
+                .fold(0.0_f32, |m, v| m.max(*v));
+            let half = (level * (rect.height() * 0.5 - 1.5)).max(0.5);
+            let line = [
+                egui::pos2(x, rect.center().y - half),
+                egui::pos2(x, rect.center().y + half),
+            ];
+            painter.line_segment(line, Stroke::new(1.0_f32, light));
+            x += 2.0;
+        }
+    }
+    let seen = rect.intersect(painter.clip_rect());
+    if seen.width() > 26.0 {
+        let painter = painter.with_clip_rect(seen);
+        let name = truncate(name, ((seen.width() / 6.0) as usize).max(3));
+        let text = painter.layout_no_wrap(name, FontId::proportional(11.0), Color32::WHITE);
+        let at = seen.left_center() + Vec2::new(6.0, -text.size().y * 0.5);
+        if wave.is_some() {
+            // Keeps the name readable on top of a busy waveform.
+            let plate = Rect::from_min_size(at, text.size()).expand2(Vec2::new(4.0, 1.0));
+            painter.rect_filled(plate, 2.0, color.lerp_to_gamma(Color32::BLACK, 0.35));
+        }
+        painter.galley(at, text, Color32::WHITE);
+    }
+    let stroke = if on {
+        Stroke::new(1.5_f32, Color32::WHITE)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_black_alpha(110))
+    };
+    painter.rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sounds_at_the_same_time_get_their_own_rows() {
+        let bar = |id: &str, start, duration| SoundBar {
+            id: id.into(),
+            start,
+            duration,
+            row: 9,
+        };
+        let mut bars = [bar("c", 5.0, 2.0), bar("a", 0.0, 4.0), bar("b", 1.0, 10.0)];
+        assign_rows(&mut bars);
+        let rows: Vec<(&str, usize)> = bars.iter().map(|b| (b.id.as_str(), b.row)).collect();
+        assert_eq!(rows, [("a", 0), ("b", 1), ("c", 0)]);
     }
 }

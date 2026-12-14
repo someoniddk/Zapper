@@ -228,6 +228,7 @@ fn collect_theme_assets(cat: &mut ThemeCatalog, root: &XmlNode, theme_id: &str, 
                 .or_else(|| bg.attr("file"))
                 .unwrap_or_default()
                 .to_string();
+            composite.colors = piece_colors(bg);
         }
         for layer in cbg.children_named("prop") {
             let file = layer
@@ -250,6 +251,7 @@ fn collect_theme_assets(cat: &mut ThemeCatalog, root: &XmlNode, theme_id: &str, 
                     .child_text("face")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1),
+                colors: piece_colors(layer),
             });
         }
         composite.layers.sort_by_key(|l| l.index);
@@ -294,14 +296,12 @@ fn collect_theme_assets(cat: &mut ThemeCatalog, root: &XmlNode, theme_id: &str, 
                 .attr("thumb")
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty()),
-            tags: vec![
-                prop.attr("holdable").unwrap_or_default().to_string(),
-                prop.attr("placeable").unwrap_or_default().to_string(),
-                prop.attr("wearable").unwrap_or_default().to_string(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect(),
+            // How the classic tray grouped its props.
+            tags: ["holdable", "wearable"]
+                .into_iter()
+                .filter(|a| prop.attr_bool(a))
+                .map(str::to_string)
+                .collect(),
             ..Default::default()
         });
     }
@@ -631,23 +631,10 @@ fn merge_cc_catalog(cat: &mut ThemeCatalog, root: &XmlNode, store: &AssetStore, 
         };
 
         if let Some(dc) = bs.child("default_char") {
-            for c in dc.children_named("color") {
-                if let Some(role) = c.attr("r") {
-                    if let Some(hex) = parse_hex(c.text_trim()) {
-                        shape.colors.insert(role.to_string(), color_hex(hex));
-                    }
-                }
-            }
-            for c in dc.children_named("component") {
-                if let (Some(ty), Some(cid)) = (c.attr("type"), c.attr("component_id")) {
-                    shape.parts.insert(ty.to_string(), cid.to_string());
-                }
-            }
-            for c in dc.children_named("library") {
-                if let (Some(ty), Some(cid)) = (c.attr("type"), c.attr("component_id")) {
-                    shape.parts.insert(ty.to_string(), cid.to_string());
-                }
-            }
+            let design = crate::import::CharacterDesign::read(dc);
+            shape.colors = design.colors;
+            shape.parts = design.parts;
+            shape.figure = design.figure;
         }
 
         // Body art (`upper_body`, `lower_body`, `skeleton`, ...) lives inside
@@ -658,20 +645,27 @@ fn merge_cc_catalog(cat: &mut ThemeCatalog, root: &XmlNode, store: &AssetStore, 
             .children_named("component")
             .chain(bs.children_named("library"))
         {
-            if let Some(def) = component_from(child, true, store, cc_theme) {
-                if !cat
-                    .components
-                    .iter()
-                    .any(|c| c.category == def.category && c.id == def.id)
-                {
+            // Libraries are single files, components have folders.
+            let nested = child.name == "component";
+            let Some(mut def) = component_from(child, nested, store, cc_theme) else {
+                continue;
+            };
+            let known = cat.components.iter_mut();
+            let mut known = known.filter(|c| c.category == def.category && c.id == def.id);
+            match known.next() {
+                // Listed for another shape too, or for all.
+                Some(c) if !c.shapes.is_empty() => c.shapes.push(id.to_string()),
+                Some(_) => {}
+                None => {
+                    def.shapes.push(id.to_string());
                     cat.components.push(def);
                 }
             }
         }
-        for a in bs.children_named("action") {
-            if let Some(def) = action_from(a) {
-                shape.actions.push(def);
-            }
+        // The newer themes group their actions in packs.
+        let packs = bs.children_named("actionpack").filter(|p| p.attr("enable") != Some("N"));
+        for holder in std::iter::once(bs).chain(packs) {
+            shape.actions.extend(holder.children_named("action").filter_map(action_from));
         }
         cat.bodyshapes.push(shape);
     }
@@ -740,6 +734,7 @@ fn component_from(
             .unwrap_or(0),
         thumb: node.attr("thumb").map(|s| s.to_string()).filter(|s| !s.is_empty()),
         nested,
+        shapes: Vec::new(),
     })
 }
 
@@ -772,9 +767,14 @@ fn action_from(node: &XmlNode) -> Option<ActionDef> {
             }
         }
     }
+    for p in node.children_named("prop") {
+        if let (Some(theme), Some(file)) = (p.attr("theme"), p.attr("id")) {
+            props.push(format!("{theme}.{file}"));
+        }
+    }
     Some(ActionDef {
+        name: clean_name(node.attr("name"), &id),
         id,
-        name: clean_name(node.attr("name"), ""),
         looped: node.attr("loop").map(|s| s != "N").unwrap_or(true),
         total_frames: node
             .attr("totalframe")
@@ -792,6 +792,16 @@ fn action_from(node: &XmlNode) -> Option<ActionDef> {
     })
 }
 
+/// The recoloring given to one piece of a furnished background.
+fn piece_colors(node: &XmlNode) -> BTreeMap<String, String> {
+    node.children_named("color")
+        .filter_map(|c| {
+            let hex = crate::import::legacy_color(c.text_trim())?;
+            Some((c.attr("r")?.to_string(), hex))
+        })
+        .collect()
+}
+
 fn clean_name(name: Option<&str>, fallback: &str) -> String {
     match name {
         Some(n) if !n.trim().is_empty() && n.trim() != "Y" && n.trim() != "N" => {
@@ -801,7 +811,7 @@ fn clean_name(name: Option<&str>, fallback: &str) -> String {
     }
 }
 
-fn prettify(s: &str) -> String {
+pub(crate) fn prettify(s: &str) -> String {
     let s = s.trim_end_matches(".swf").replace(['_', '-'], " ");
     let mut out = String::with_capacity(s.len());
     let mut upper = true;

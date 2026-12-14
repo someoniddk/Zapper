@@ -23,8 +23,8 @@ fn main() {
             for op in &frame.ops {
                 ops += 1;
                 let mut pts: Vec<(f32, f32)> = Vec::new();
-                let mut cur = (0.0, 0.0);
-                for seg in &op.path {
+                let mut cur;
+                for seg in op.path.iter() {
                     match *seg {
                         PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
                             cur = (x, y);
@@ -64,7 +64,7 @@ fn main() {
             for frame in &export.frames {
                 for op in &frame.ops {
                     eops += 1;
-                    for seg in &op.path {
+                    for seg in op.path.iter() {
                         let pt = match *seg {
                             PathSeg::Move(x, y) | PathSeg::Line(x, y) | PathSeg::Quad(_, _, x, y) => (x, y),
                             PathSeg::Close => continue,

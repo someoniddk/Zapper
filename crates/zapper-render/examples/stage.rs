@@ -58,8 +58,7 @@ fn main() {
         name: String::new(),
         file: None,
         color: Some("#DCE6F0".into()),
-        composite: None,
-        colors: Default::default(),
+        ..Default::default()
     });
     let mut actor = Actor::new(&character, 5);
     actor.x = 275.0;

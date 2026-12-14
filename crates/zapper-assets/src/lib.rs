@@ -9,6 +9,7 @@ pub mod import;
 pub mod store;
 pub mod swf_import;
 pub mod voices;
+pub mod online_voices;
 pub mod xml;
 pub mod zip;
 

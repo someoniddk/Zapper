@@ -2,15 +2,13 @@
 //!
 //! Usage: cargo run -p zapper-render --example character -- [theme] [action] [out.png]
 
-use std::collections::BTreeMap;
-
 use tiny_skia::{Color, Pixmap};
 use zapper_assets::catalog::{default_character, CatalogCache};
 use zapper_assets::store::AssetStore;
 use zapper_assets::swf_import::ClipCache;
-use zapper_render::character::{character_bounds, character_ground, render_character};
+use zapper_render::character::{character_bounds, character_ground, render_character, Pose};
 use zapper_render::draw::Palette;
-use zapper_render::library::load_character_assets;
+use zapper_render::library::{load_character_assets, Performance};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -45,23 +43,17 @@ fn main() {
     );
 
     let cache = ClipCache::new(256);
-    let faces: BTreeMap<String, String> = BTreeMap::new();
-    let assets = load_character_assets(&store, &catalog, &cache, &character, &action, &faces);
-    for (category, clip) in &assets.parts {
-        eprintln!(
-            "part {category}: frames={} ops={} exports={}",
-            clip.frame_count,
-            clip.frames.first().map(|f| f.ops.len()).unwrap_or(0),
-            clip.exports.len()
-        );
+    let doing = Performance { action: &action, ..Default::default() };
+    let assets = load_character_assets(&store, &catalog, &cache, &character, &doing);
+    eprintln!("action: {:?} frames", assets.rig.as_ref().map(|s| s.frame_count));
+    for (slot, clip) in &assets.body {
+        eprintln!("{slot}: frames={} drawings={}", clip.frames.len(), clip.exports.len());
     }
-    eprintln!(
-        "skeleton: {:?}",
-        assets.skeleton.as_ref().map(|s| s.frame_count)
-    );
-
+    for part in &assets.head {
+        eprintln!("head: {}", part.category);
+    }
     let ground = character_ground(&assets);
-    let bounds = character_bounds(&assets, 0);
+    let bounds = character_bounds(&assets, &Pose::default());
     eprintln!("ground={ground} bounds={bounds:?}");
 
     let mut pixmap = Pixmap::new(550, 360).expect("pixmap");
@@ -69,7 +61,7 @@ fn main() {
     let palette = Palette::for_character(&catalog, &character);
     // Feet at y=330, centered on the stage.
     let m = zapper_render::actor_transform(275.0, 330.0, 1.0, false, ground);
-    render_character(&mut pixmap, &assets, &palette, m, 0, 0, 1.0);
+    render_character(&mut pixmap, &assets, &palette, m, &Pose::default(), 1.0);
     pixmap.save_png(&out).expect("save png");
     eprintln!("wrote {out}");
 }

@@ -6,12 +6,17 @@
 
 pub mod character;
 pub mod draw;
+pub mod effects;
+pub mod layers;
 pub mod library;
 pub mod stage;
 
 pub use draw::{draw_clip, draw_ops, draw_symbol, ops_bounds, Palette};
 pub use character::{
-    actor_transform, character_bounds, character_ground, render_character, CharacterAssets,
+    actor_transform, character_bounds, character_ground, render_character, CharacterAssets, Pose,
 };
-pub use library::load_character_assets;
-pub use stage::{draw_background, StageRenderer};
+pub use library::{load_character_assets, Performance};
+pub use stage::{
+    camera_matrix, draw_background, Anatomy, BackdropSpot, StageObject, StageRenderer, StageView,
+    BLEED,
+};

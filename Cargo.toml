@@ -19,7 +19,7 @@ authors = ["Zapper contributors"]
 [workspace.dependencies]
 anyhow = "1.0"
 thiserror = "2.0"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 quick-xml = "0.41"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
@@ -34,3 +34,20 @@ zapper-assets = { path = "crates/zapper-assets" }
 zapper-render = { path = "crates/zapper-render" }
 zapper-audio = { path = "crates/zapper-audio" }
 zapper-export = { path = "crates/zapper-export" }
+
+# Plain `cargo run` should feel like the real thing: decoding and drawing are
+# far too slow without optimisation. Dependencies only build once.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.zapper-assets]
+opt-level = 3
+
+[profile.dev.package.zapper-render]
+opt-level = 3
+
+[profile.dev.package.zapper-audio]
+opt-level = 3

@@ -54,6 +54,7 @@ fn main() {
         audio_file: None,
         estimate: false,
         show_bubble: true,
+        volume: 1.0,
     });
     scene.actors.push(actor);
     scene.bubbles.push(Bubble {

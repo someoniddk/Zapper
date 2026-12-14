@@ -13,7 +13,7 @@ fn main() {
         let mut lo = (f32::INFINITY, f32::INFINITY);
         let mut hi = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut n = 0;
-        for s in &op.path {
+        for s in op.path.iter() {
             if let PathSeg::Move(x, y) | PathSeg::Line(x, y) | PathSeg::Quad(_, _, x, y) = s {
                 lo.0 = lo.0.min(*x);
                 lo.1 = lo.1.min(*y);

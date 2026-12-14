@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use zapper_assets::swf_import::{ClipCache, Clip};
 use zapper_assets::store::AssetStore;
-use zapper_core::AssetKind;
 
 fn store() -> Option<AssetStore> {
     AssetStore::default_root().map(|root| AssetStore::open(root).expect("open store"))

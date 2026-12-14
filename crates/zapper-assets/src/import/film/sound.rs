@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use zapper_core::{Project, SoundClip, SpeechCue};
+use zapper_core::{Actor, Character, Project, Scene, SoundClip, SpeechCue};
 
 use super::super::map_legacy_voice;
 use crate::xml::XmlNode;
@@ -72,9 +72,7 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
             let pitch = data.child_text("pitch").and_then(|v| v.parse().ok()).unwrap_or(0);
             let speed = data.child_text("speed").and_then(|v| v.parse().ok()).unwrap_or(0);
             let links = linkage.get(&id).cloned().unwrap_or_default();
-            if links.is_empty() {
-                warnings.push(format!("TTS sound {id} has no character linkage"));
-            }
+            let mut spoken = false;
             for (target, scene) in &links {
                 let Some(si) = project.scenes.iter().position(|sc| sc.id == *scene) else {
                     continue;
@@ -109,8 +107,26 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
                         // bubble in the archive is a separate `bubbleAsset`
                         // and is imported as a scene bubble.
                         show_bubble: false,
+                        volume: 1.0,
                     });
+                    spoken = true;
                 }
+            }
+            if !spoken {
+                // Narration, or a line whose speaker is gone. It still has to be
+                // heard, so an invisible narrator says it.
+                narrator(&mut project.scenes[idx]).speech.push(SpeechCue {
+                    time: local,
+                    duration,
+                    text,
+                    voice,
+                    pitch,
+                    speed,
+                    audio_file: None,
+                    estimate: false,
+                    show_bubble: false,
+                    volume: 1.0,
+                });
             }
         } else {
             let volume = s.attr("vol").and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
@@ -128,4 +144,21 @@ pub fn attach_sounds(film: &XmlNode, project: &mut Project, warnings: &mut Vec<S
             });
         }
     }
+}
+
+/// The scene's hidden speaker for lines that belong to no character.
+fn narrator(scene: &mut Scene) -> &mut Actor {
+    const ID: &str = "narrator";
+    let i = match scene.actors.iter().position(|a| a.id == ID) {
+        Some(i) => i,
+        None => {
+            let mut actor = Actor::new(&Character::default(), 0);
+            actor.id = ID.into();
+            actor.name = "Narrator".into();
+            actor.hidden = true;
+            scene.actors.push(actor);
+            scene.actors.len() - 1
+        }
+    };
+    &mut scene.actors[i]
 }

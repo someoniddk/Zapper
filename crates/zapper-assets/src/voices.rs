@@ -1,8 +1,8 @@
 //! Legacy GoAnimate TTS voice ids mapped to espeak-ng voices.
 //!
 //! The classic studio offered ~440 voices from several vendors (Vocalware,
-//! ReadLoud, Acapela, Ivona, ...). Zapper synthesises with espeak-ng, so each
-//! legacy id collapses to a language + gender variant. The table below was
+//! ReadLoud, Acapela, Ivona, ...). Those that can still be heard are in
+//! [`crate::online_voices`]; every other id collapses to a language + gender variant. The table below was
 //! generated from Wrapper: Offline's `tts/info.json`; ids ending in `_legacy`
 //! refer to the same voice under its older name.
 
@@ -64,13 +64,15 @@ const LEGACY_VOICES: &[(&str, &str, &[&str])] = &[
     ("zh", "M", &["kaho", "kiang", "liang"]),
 ];
 
-/// Map a legacy voice id to an espeak-ng voice name. Unknown ids fall back to
+/// Map a legacy voice id to the original voice if it can still be heard, and
+/// otherwise to an espeak-ng voice name. Unknown ids fall back to
 /// American English male, the studio's default narrator.
 pub fn map_legacy_voice(id: &str) -> String {
     let base = id.strip_suffix("_legacy").unwrap_or(id).to_ascii_lowercase();
     for (lang, gender, ids) in LEGACY_VOICES {
         if ids.iter().any(|v| *v == base) {
-            return espeak_voice(lang, gender);
+            return crate::online_voices::online_for_legacy(&base, lang)
+                .map_or_else(|| espeak_voice(lang, gender), |v| v.id());
         }
     }
     "en-us".to_string()
@@ -83,10 +85,12 @@ fn espeak_voice(lang: &str, gender: &str) -> String {
         "nb" => "no",
         other => other,
     };
+    // espeak-ng voice names are lower case (`en-us`, `en-gb`).
+    let lang = lang.to_ascii_lowercase();
     if gender == "F" {
         format!("{lang}+f2")
     } else {
-        lang.to_string()
+        lang
     }
 }
 
@@ -97,7 +101,7 @@ mod tests {
     #[test]
     fn maps_known_voices() {
         assert_eq!(map_legacy_voice("kenneth"), "en-us");
-        assert_eq!(map_legacy_voice("jennifer"), "en-us+f2");
+        assert_eq!(map_legacy_voice("jennifer"), "jennifer@readloud.net");
         assert_eq!(map_legacy_voice("charlie_legacy"), "en-gb");
         assert_eq!(map_legacy_voice("daniel"), "en-gb");
         assert_eq!(map_legacy_voice("katrin"), "de+f2");

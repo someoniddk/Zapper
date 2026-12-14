@@ -17,13 +17,15 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use tiny_skia::{
-    Color as SkColor, FillRule, FilterQuality, LineCap, LineJoin, LinearGradient, Paint, Path,
-    PathBuilder, Pattern, Pixmap, Point, RadialGradient, SpreadMode, Stroke as SkStroke,
+    BlendMode, Color as SkColor, FillRule, FilterQuality, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
+    PathBuilder, Pattern, Pixmap, PixmapRef, Point, RadialGradient, SpreadMode, Stroke as SkStroke,
     Transform,
 };
 use zapper_assets::swf_import::{
-    BitmapImage, Clip, DrawOp, Fill, GradientFill, Mat, PathSeg, Stroke,
+    BitmapImage, Clip, DrawOp, Fill, GradientFill, Mat, PathSeg, Stroke, KEYED,
 };
+
+use crate::layers::{draw_sections, visible_ops, Section};
 
 /// Half the extent of Flash gradient space, in shape-local pixels.
 pub const GRADIENT_HALF_EXTENT: f32 = 819.2;
@@ -33,7 +35,8 @@ pub const GRADIENT_HALF_EXTENT: f32 = 819.2;
 pub struct Palette {
     /// Role name → final RGBA.
     pub roles: BTreeMap<String, [u8; 4]>,
-    /// Authored placeholder RGB (packed `0xRRGGBB`) → final RGBA.
+    /// Authored placeholder RGB (packed `0xRRGGBB`) → final RGBA, for art that
+    /// uses flat colours as keys. See [`KEYED`].
     pub placeholders: BTreeMap<u32, [u8; 4]>,
 }
 
@@ -50,34 +53,39 @@ impl Palette {
     pub fn for_character(catalog: &zapper_core::ThemeCatalog, character: &zapper_core::Character) -> Self {
         let mut palette = Palette::default();
         for slot in &catalog.colors {
-            let color = character.color(&slot.role);
-            palette.roles.insert(slot.role.clone(), color);
+            // A colour that was never chosen stays as the artist drew it.
+            let chosen = character.colors.get(&slot.role);
+            let Some(color) = chosen.and_then(|c| zapper_core::parse_hex(c)) else {
+                continue;
+            };
             if let Some(ph) = slot.placeholder.as_deref().and_then(zapper_core::parse_hex) {
                 palette.placeholders.insert(pack([ph[0], ph[1], ph[2]]), color);
             }
         }
-        // Roles without a catalog slot still fall back to the classic defaults.
-        for (role, _, hex) in zapper_core::COLOR_ROLES {
-            if !palette.roles.contains_key(*role) {
-                if let Some(c) = zapper_core::parse_hex(hex) {
-                    palette.roles.insert((*role).to_string(), c);
-                }
+        palette.with_colors(&character.colors)
+    }
+
+    /// This palette with some roles recoloured.
+    pub fn with_colors(mut self, colors: &BTreeMap<String, String>) -> Self {
+        for (role, hex) in colors {
+            if let Some(c) = zapper_core::parse_hex(hex) {
+                self.roles.insert(role.clone(), c);
             }
         }
-        palette
+        self
     }
 
     /// Resolve one authored color to its final color.
     pub fn resolve(&self, src: [u8; 4], role: Option<&str>) -> [u8; 4] {
-        if let Some(role) = role {
-            if let Some(dst) = self.roles.get(role) {
-                return [dst[0], dst[1], dst[2], scale_alpha(src[3], dst[3])];
-            }
+        let dst = match role {
+            Some(KEYED) => self.placeholders.get(&pack([src[0], src[1], src[2]])),
+            Some(role) => self.roles.get(role),
+            None => None,
+        };
+        match dst {
+            Some(dst) => [dst[0], dst[1], dst[2], scale_alpha(src[3], dst[3])],
+            None => src,
         }
-        if let Some(dst) = self.placeholders.get(&pack([src[0], src[1], src[2]])) {
-            return [dst[0], dst[1], dst[2], scale_alpha(src[3], dst[3])];
-        }
-        src
     }
 }
 
@@ -92,17 +100,6 @@ fn scale_alpha(src: u8, dst_alpha: u8) -> u8 {
 /// Convert an importer matrix into a tiny-skia transform.
 pub fn to_transform(m: Mat) -> Transform {
     Transform::from_row(m.a, m.b, m.c, m.d, m.tx, m.ty)
-}
-
-fn mat_from(x: Transform) -> Mat {
-    Mat {
-        a: x.sx,
-        b: x.ky,
-        c: x.kx,
-        d: x.sy,
-        tx: x.tx,
-        ty: x.ty,
-    }
 }
 
 pub fn compose(parent: Mat, child: Mat) -> Mat {
@@ -142,36 +139,13 @@ pub fn draw_clip(
     alpha: f32,
     palette: &Palette,
 ) {
-    draw_clip_inner(canvas, clip, frame, xform, Mat::IDENTITY, alpha, palette);
-}
-
-/// Like [`draw_clip`], with a transform applied between each op's placement
-/// and its geometry.
-pub fn draw_clip_inner(
-    canvas: &mut Pixmap,
-    clip: &Clip,
-    frame: usize,
-    xform: Mat,
-    inner: Mat,
-    alpha: f32,
-    palette: &Palette,
-) {
-    if clip.frames.is_empty() {
-        return;
+    let frame = frame.min(clip.frames.len().saturating_sub(1));
+    if let Some(frame) = clip.frames.get(frame) {
+        draw_ops(canvas, &frame.ops, &clip.images, xform, alpha, palette);
     }
-    let frame = frame.min(clip.frames.len() - 1);
-    draw_ops_inner(
-        canvas,
-        &clip.frames[frame].ops,
-        &clip.images,
-        xform,
-        inner,
-        alpha,
-        palette,
-    );
 }
 
-/// Draw one exported symbol frame (eyes, eyebrows, hair, ...).
+/// Draw a drawing looked up by name. False if the clip has no such drawing.
 pub fn draw_symbol(
     canvas: &mut Pixmap,
     clip: &Clip,
@@ -181,51 +155,13 @@ pub fn draw_symbol(
     alpha: f32,
     palette: &Palette,
 ) -> bool {
-    draw_symbol_inner(
-        canvas,
-        clip,
-        class_name,
-        frame,
-        xform,
-        Mat::IDENTITY,
-        alpha,
-        palette,
-    )
-}
-
-/// Like [`draw_symbol`], with a transform applied between each op's placement
-/// and its geometry.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_symbol_inner(
-    canvas: &mut Pixmap,
-    clip: &Clip,
-    class_name: &str,
-    frame: usize,
-    xform: Mat,
-    inner: Mat,
-    alpha: f32,
-    palette: &Palette,
-) -> bool {
     let Some(symbol) = clip.export(class_name) else {
         return false;
     };
-    if symbol.frames.is_empty() {
-        return false;
+    let frame = frame.min(symbol.frames.len().saturating_sub(1));
+    if let Some(frame) = symbol.frames.get(frame) {
+        draw_ops(canvas, &frame.ops, &clip.images, xform, alpha, palette);
     }
-    let frame = if symbol.frames.len() > 1 {
-        frame % symbol.frames.len()
-    } else {
-        0
-    };
-    draw_ops_inner(
-        canvas,
-        &symbol.frames[frame].ops,
-        &clip.images,
-        xform,
-        inner,
-        alpha,
-        palette,
-    );
     true
 }
 
@@ -238,73 +174,58 @@ pub fn draw_ops(
     alpha: f32,
     palette: &Palette,
 ) {
-    draw_ops_inner(
-        canvas,
-        ops,
-        images,
-        xform,
-        Mat::IDENTITY,
-        alpha,
-        palette,
-    );
+    draw_sections(canvas, &[Section::new(ops, images, xform)], alpha, palette);
 }
 
-/// Like [`draw_ops`], with an extra transform applied to each op after its
-/// own placement matrix. Pair components (eyes, eyebrows) scale their two
-/// halves around each child's origin, which this reproduces.
+/// Draw a single path.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_ops_inner(
+pub(crate) fn draw_op(
     canvas: &mut Pixmap,
-    ops: &[DrawOp],
+    op: &DrawOp,
     images: &BTreeMap<u16, BitmapImage>,
-    xform: Mat,
-    inner: Mat,
+    effective: Mat,
     alpha: f32,
     palette: &Palette,
+    mask: Option<&Mask>,
+    blend: BlendMode,
 ) {
-    for op in ops {
-        let effective = xform * op.matrix * inner;
-        let Some(path) = build_path(&op.path) else {
-            continue;
-        };
-        let Some(path) = path.transform(to_transform(effective)) else {
-            continue;
-        };
-        let op_alpha = alpha * op.alpha;
-        if let Some(fill) = &op.fill {
-            match fill {
-                Fill::Bitmap { image_id, matrix } => {
-                    draw_bitmap_fill(
-                        canvas,
-                        &path,
-                        *image_id,
-                        *matrix,
-                        images,
-                        effective,
-                        op_alpha,
-                    );
-                }
-                _ => {
-                    if let Some(paint) =
-                        paint_for_fill(fill, op.role.as_deref(), op_alpha, palette, effective)
-                    {
-                        canvas.fill_path(
-                            &path,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-                }
+    let path = build_path(&op.path).and_then(|p| p.transform(to_transform(effective)));
+    let Some(path) = path else {
+        return;
+    };
+    let op_alpha = alpha * op.alpha;
+    match &op.fill {
+        Some(Fill::Bitmap {
+            image_id,
+            matrix,
+            repeat,
+        }) => {
+            let spread = if *repeat {
+                SpreadMode::Repeat
+            } else {
+                SpreadMode::Pad
+            };
+            draw_bitmap_fill(
+                canvas, &path, *image_id, *matrix, spread, images, effective, op_alpha, mask,
+                blend,
+            );
+        }
+        Some(fill) => {
+            let role = op.role.as_deref();
+            if let Some(mut paint) = paint_for_fill(fill, role, op_alpha, palette, effective) {
+                paint.blend_mode = blend;
+                canvas.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
             }
         }
-        if let Some(stroke) = &op.stroke {
-            draw_stroke(canvas, &path, stroke, effective, op_alpha, op.role.as_deref(), palette);
-        }
+        None => {}
+    }
+    if let Some(stroke) = &op.stroke {
+        let role = op.role.as_deref();
+        draw_stroke(canvas, &path, stroke, effective, op_alpha, role, palette, mask);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_stroke(
     canvas: &mut Pixmap,
     path: &Path,
@@ -313,6 +234,7 @@ fn draw_stroke(
     alpha: f32,
     role: Option<&str>,
     palette: &Palette,
+    mask: Option<&Mask>,
 ) {
     let color = palette.resolve(stroke.color, role);
     let Some(color) = sk_color(color, alpha) else {
@@ -337,7 +259,7 @@ fn draw_stroke(
         },
         ..Default::default()
     };
-    canvas.stroke_path(path, &paint, &sk, Transform::identity(), None);
+    canvas.stroke_path(path, &paint, &sk, Transform::identity(), mask);
 }
 
 fn paint_for_fill(
@@ -447,19 +369,23 @@ fn gradient_paint(
     Some(paint)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_bitmap_fill(
     canvas: &mut Pixmap,
     path: &Path,
     image_id: u16,
     matrix: Mat,
+    spread: SpreadMode,
     images: &BTreeMap<u16, BitmapImage>,
     effective: Mat,
     alpha: f32,
+    mask: Option<&Mask>,
+    blend: BlendMode,
 ) {
     let Some(image) = images.get(&image_id) else {
         return;
     };
-    let Some(pixmap) = pixmap_from_rgba(image.width, image.height, &image.rgba) else {
+    let Some(pixmap) = PixmapRef::from_bytes(&image.rgba, image.width, image.height) else {
         return;
     };
     // Bitmap pixel coordinates → shape-local pixels, then to canvas.
@@ -473,35 +399,27 @@ fn draw_bitmap_fill(
     };
     let to_canvas = to_transform(effective * bitmap_space);
     let shader = Pattern::new(
-        pixmap.as_ref(),
-        SpreadMode::Pad,
+        pixmap,
+        spread,
         FilterQuality::Bilinear,
         alpha.clamp(0.0, 1.0),
         to_canvas,
     );
     let mut paint = Paint::default();
     paint.shader = shader;
+    paint.blend_mode = blend;
     paint.anti_alias = true;
-    canvas.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+    canvas.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask);
 }
 
 /// Bounds of a list of ops after applying `xform` (canvas space).
 pub fn ops_bounds(ops: &[DrawOp], xform: Mat) -> Option<(f32, f32, f32, f32)> {
-    ops_bounds_inner(ops, xform, Mat::IDENTITY)
-}
-
-/// Bounds of a list of ops after applying `xform` and a per-op `inner`.
-pub fn ops_bounds_inner(
-    ops: &[DrawOp],
-    xform: Mat,
-    inner: Mat,
-) -> Option<(f32, f32, f32, f32)> {
     let mut lo = (f32::INFINITY, f32::INFINITY);
     let mut hi = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut any = false;
-    for op in ops {
-        let m = xform * op.matrix * inner;
-        for seg in &op.path {
+    for op in visible_ops(ops) {
+        let m = xform * op.matrix;
+        for seg in op.path.iter() {
             let pts: &[(f32, f32)] = match seg {
                 PathSeg::Move(x, y) | PathSeg::Line(x, y) => &[(*x, *y)],
                 PathSeg::Quad(cx, cy, x, y) => &[(*cx, *cy), (*x, *y)],
@@ -552,9 +470,4 @@ pub fn pixmap_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Pixmap> 
         px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
     }
     Pixmap::from_vec(data, size)
-}
-
-#[allow(dead_code)]
-fn _unused(x: Transform) -> Mat {
-    mat_from(x)
 }

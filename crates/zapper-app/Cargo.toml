@@ -16,6 +16,7 @@ serde_json.workspace = true
 eframe.workspace = true
 egui.workspace = true
 tiny-skia.workspace = true
+image.workspace = true
 zapper-core.workspace = true
 zapper-assets.workspace = true
 zapper-render.workspace = true

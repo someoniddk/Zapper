@@ -61,7 +61,7 @@ pub fn camera_from_effect(ea: &XmlNode, wide: bool, duration: f32) -> Option<Cam
     };
     let is_pan = effect.attr("isPan") == Some("true");
     let keys = if is_pan && ox.len() >= 2 {
-        vec![key(frame(0), 0.0), key(frame(last), duration)]
+        vec![key(frame(0), 0.0), key(frame(last), super::whole_scene(duration).seconds().1)]
     } else {
         vec![key(frame(last), 0.0)]
     };

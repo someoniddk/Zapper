@@ -3,6 +3,16 @@ name = "zapper-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-authors.workspace = true
+
+[[bin]]
+name = "zapper-cli"
+path = "src/main.rs"
 
 [dependencies]
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+zapper-core = { workspace = true }
+zapper-assets = { workspace = true }
+zapper-render = { workspace = true }
+zapper-export = { workspace = true }
+zapper-audio.workspace = true

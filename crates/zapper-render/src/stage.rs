@@ -5,25 +5,30 @@
 //! Zapper display lists by the importer, and rasterised with tiny-skia. No
 //! Flash runtime is involved.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use tiny_skia::{
+    FilterQuality,
     Color as SkColor, FillRule, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke,
     Transform,
 };
 use zapper_assets::store::AssetStore;
-use zapper_assets::swf_import::{Clip, ClipCache, Mat};
+use zapper_assets::swf_import::{Clip, ClipCache, ClipFrame, DrawOp, LayerBlend, Mark, Mat};
 use zapper_core::{
-    parse_hex, AssetKind, Bubble, BubbleKind, Character, CharacterKind, EffectObject,
-    Project, PropObject, Scene, SceneBackground, SpeechCue, ThemeCatalog,
+    parse_hex, AssetKind, BackdropPart, Bubble, BubbleKind, Character, CharacterKind, EffectObject,
+    Project, PropObject, Scene, SceneBackground, SpeechCue, ThemeCatalog, VoiceLevels, VOICE_RATE,
 };
 
-use crate::character::{character_ground, render_character, CharacterAssets};
-use crate::draw::{draw_clip, to_transform, Palette};
-use crate::library::{load_character_assets, resolve_face_states};
+use crate::character::{
+    character_bounds, character_ground, render_character, CharacterAssets, Pose,
+};
+use crate::layers::{draw_sections, visible_ops, Section};
+use crate::draw::{draw_clip, draw_ops, ops_bounds, to_transform, Palette};
+use crate::effects::{self, Moment};
+use crate::library::{load_character_assets, resolve_face_states, Performance};
 
 /// Font used by GoAnimate's speech bubbles. Embedded so exported projects and
 /// standalone builds never depend on system fonts being present.
@@ -64,14 +69,37 @@ fn rotate(deg: f32) -> Mat {
     }
 }
 
-fn mat_from_transform(t: Transform) -> Mat {
-    Mat {
-        a: t.sx,
-        b: t.ky,
-        c: t.kx,
-        d: t.sy,
-        tx: t.tx,
-        ty: t.ty,
+/// Most a background is enlarged for zoomed shots, to bound memory use.
+/// Memory for drawn backdrops; moving ones keep a picture for every frame.
+const MAX_BACKGROUND_BYTES: usize = 256 << 20;
+const MAX_BACKGROUND_DETAIL: f32 = 3.0;
+
+/// Stage units of background art kept beyond each edge of the screen. A shaken
+/// scene shows some of it, and the editor shows all of it.
+pub const BLEED: f32 = 48.0;
+
+/// How a scene is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageView {
+    /// Extra pixels around the screen, for seeing what is just outside it.
+    pub margin: (u32, u32),
+    /// Follow the scene's camera. Without it the whole scene is shown.
+    pub camera: bool,
+    /// Hold the scene still and lit, so it can be worked on while it would
+    /// shake, hang upside down or be faded to black.
+    pub editing: bool,
+    /// Leave out the scene's paper, so only objects are drawn.
+    pub clear: bool,
+}
+
+impl Default for StageView {
+    fn default() -> Self {
+        Self {
+            margin: (0, 0),
+            camera: true,
+            editing: false,
+            clear: false,
+        }
     }
 }
 
@@ -81,7 +109,10 @@ fn stage_fit(vw: f32, vh: f32, out_w: u32, out_h: u32) -> (f32, u32, u32) {
     let s = (sw / vw).min(sh / vh);
     let w = (vw * s).round().max(1.0) as u32;
     let h = (vh * s).round().max(1.0) as u32;
-    (s, w, h)
+    // Video sizes are whole even numbers, so a matching shape can still be a
+    // pixel or two off. Fill the frame rather than leave a black line.
+    let fill = |got: u32, want: u32| if want.abs_diff(got) <= 2 { want } else { got };
+    (s, fill(w, out_w.max(1)), fill(h, out_h.max(1)))
 }
 
 fn hex_color(s: &str, fallback: [u8; 4]) -> [u8; 4] {
@@ -95,6 +126,83 @@ struct CachedCharacter {
     ground: f32,
 }
 
+/// Finished pictures of things that look the same in many frames.
+#[derive(Default)]
+struct Pictures {
+    ready: HashMap<String, (i32, i32, Option<Pixmap>)>,
+    /// Drawn once so far. Most pictures in a camera move never come back, so
+    /// only the second time is worth keeping.
+    seen: HashSet<String>,
+    bytes: usize,
+}
+
+impl Pictures {
+    const MAX_BYTES: usize = 192 << 20;
+
+    fn draw(&mut self, canvas: &mut Pixmap, key: String, mut draw: impl FnMut(&mut Pixmap)) {
+        if !self.ready.contains_key(&key) {
+            if self.seen.len() > 4096 {
+                self.seen.clear();
+            }
+            if self.seen.insert(key.clone()) {
+                draw(canvas);
+                return;
+            }
+            let mut whole = Pixmap::new(canvas.width(), canvas.height()).expect("pixmap");
+            draw(&mut whole);
+            let picture = trimmed(&whole);
+            self.bytes += picture.2.as_ref().map_or(0, |p| p.data().len());
+            if self.bytes > Self::MAX_BYTES {
+                self.ready.clear();
+                self.bytes = picture.2.as_ref().map_or(0, |p| p.data().len());
+            }
+            self.ready.insert(key.clone(), picture);
+        }
+        if let (x, y, Some(picture)) = &self.ready[&key] {
+            let paint = PixmapPaint::default();
+            canvas.draw_pixmap(*x, *y, picture.as_ref(), &paint, Transform::identity(), None);
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The part of a picture that has something in it, and where that was.
+fn trimmed(whole: &Pixmap) -> (i32, i32, Option<Pixmap>) {
+    let w = whole.width() as usize;
+    let (mut left, mut right, mut top, mut bottom) = (w, 0, usize::MAX, 0);
+    for (y, row) in whole.data().chunks_exact(w * 4).enumerate() {
+        let seen = |px: &[u8]| px[3] > 0;
+        if let Some(first) = row.chunks_exact(4).position(seen) {
+            let last = row.chunks_exact(4).rposition(seen).unwrap_or(first);
+            (left, right) = (left.min(first), right.max(last + 1));
+            (top, bottom) = (top.min(y), y + 1);
+        }
+    }
+    if left >= right {
+        return (0, 0, None);
+    }
+    let mut out = Pixmap::new((right - left) as u32, (bottom - top) as u32).expect("not empty");
+    let rows = out.data_mut().chunks_exact_mut((right - left) * 4);
+    for (y, row) in rows.enumerate() {
+        let start = ((top + y) * w + left) * 4;
+        row.copy_from_slice(&whole.data()[start..start + row.len()]);
+    }
+    (left as i32, top as i32, Some(out))
+}
+
+/// Whether a drawing looks the same on its own as drawn onto the scene.
+fn mixes_plainly(clip: &Clip, frame: usize) -> bool {
+    clip.frames.get(frame).is_some_and(|f| {
+        f.ops.iter().all(|op| match &op.mark {
+            Mark::LayerBegin(style) => style.blend == LayerBlend::Normal,
+            _ => true,
+        })
+    })
+}
+
 /// Stage compositor with caches for clips, decoded backgrounds and characters.
 pub struct StageRenderer {
     store: AssetStore,
@@ -102,7 +210,13 @@ pub struct StageRenderer {
     clips: ClipCache,
     images: HashMap<PathBuf, Arc<Pixmap>>,
     backgrounds: HashMap<String, Arc<Pixmap>>,
+    furniture: Pictures,
     characters: HashMap<String, CachedCharacter>,
+    /// Y of the feet for each design, in its first pose.
+    grounds: HashMap<String, f32>,
+    voices: Arc<VoiceLevels>,
+    /// Seconds the backdrop has been running on while the movie stands still.
+    idle: f32,
     prebuilt: HashMap<PathBuf, Arc<Clip>>,
     /// Art-bounds centre of each prop clip, keyed by asset id.
     ///
@@ -123,7 +237,11 @@ impl StageRenderer {
             clips: ClipCache::new(512),
             images: HashMap::new(),
             backgrounds: HashMap::new(),
+            furniture: Pictures::default(),
             characters: HashMap::new(),
+            grounds: HashMap::new(),
+            voices: Arc::default(),
+            idle: 0.0,
             prebuilt: HashMap::new(),
             prop_centers: HashMap::new(),
             font: load_bubble_font(),
@@ -134,22 +252,50 @@ impl StageRenderer {
         &self.store
     }
 
+    /// Let the backdrop run on by itself, for editing.
+    pub fn set_idle(&mut self, seconds: f32) {
+        self.idle = seconds;
+    }
+
+    /// Whether the backdrop or its furniture moves by itself.
+    pub fn backdrop_moves(&mut self, scene: &Scene) -> bool {
+        let runs = |clip: &Clip| clip.frames.len() > 1 && clip.stop_frame.is_none();
+        let backdrop = scene.background.as_ref().and_then(|bg| self.backdrop_clip(bg));
+        backdrop.is_some_and(|clip| runs(&clip))
+            || scene
+                .props
+                .iter()
+                .filter(|p| p.attached && !p.hidden)
+                .any(|p| self.prop_clip(&p.asset_id).is_some_and(|clip| runs(&clip)))
+    }
+
     pub fn catalog(&self) -> &ThemeCatalog {
         &self.catalog
+    }
+
+    /// A fresh renderer for the same assets, for use on another thread.
+    pub fn fork(&self) -> Self {
+        let mut copy = Self::new(self.store.clone(), self.catalog.clone());
+        copy.voices = self.voices.clone();
+        copy
     }
 
     pub fn set_catalog(&mut self, catalog: Arc<ThemeCatalog>) {
         self.catalog = catalog;
         self.images.clear();
         self.backgrounds.clear();
+        self.furniture.clear();
         self.characters.clear();
+        self.grounds.clear();
         self.prebuilt.clear();
+        self.prop_centers.clear();
     }
 
     /// Drop cached raster data (used while scrubbing after asset edits).
     pub fn clear_caches(&mut self) {
         self.images.clear();
         self.backgrounds.clear();
+        self.furniture.clear();
         self.characters.clear();
         self.prop_centers.clear();
     }
@@ -195,8 +341,37 @@ impl StageRenderer {
         stage_w: u32,
         stage_h: u32,
     ) -> Pixmap {
-        let mut canvas = Pixmap::new(stage_w.max(1), stage_h.max(1)).expect("pixmap");
-        canvas.fill(SkColor::WHITE);
+        self.render_view(project, scene, local_t, stage_w, stage_h, StageView::default())
+    }
+
+    /// [`Self::render_scene`] with control over what is shown. The picture is
+    /// larger than the stage by the view's margin on every side.
+    pub fn render_view(
+        &mut self,
+        project: &Project,
+        scene: &Scene,
+        local_t: f32,
+        stage_w: u32,
+        stage_h: u32,
+        view: StageView,
+    ) -> Pixmap {
+        let (stage_w, stage_h) = (stage_w.max(1), stage_h.max(1));
+        let (mx, my) = view.margin;
+        let mut canvas = Pixmap::new(stage_w + 2 * mx, stage_h + 2 * my).expect("pixmap");
+        let paper = |canvas: &mut Pixmap, color: SkColor| {
+            let mut paint = Paint::default();
+            paint.set_color(color);
+            let screen = tiny_skia::Rect::from_xywh(
+                mx as f32,
+                my as f32,
+                stage_w as f32,
+                stage_h as f32,
+            );
+            canvas.fill_rect(screen.expect("not empty"), &paint, Transform::identity(), None);
+        };
+        if !view.clear {
+            paper(&mut canvas, SkColor::WHITE);
+        }
         let vw = project.width.max(1) as f32;
         let vh = project.height.max(1) as f32;
         let sx = stage_w as f32 / vw;
@@ -204,39 +379,74 @@ impl StageRenderer {
         let base = Mat {
             a: sx,
             d: sy,
+            tx: mx as f32,
+            ty: my as f32,
             ..Mat::IDENTITY
+        };
+        let now = Moment {
+            t: local_t,
+            scene_duration: scene.duration,
+            size: (vw, vh),
         };
 
         // Background is composed at stage resolution and cached by asset id.
-        let camera = scene.camera.sampled(local_t);
-        let cam = translate(vw * 0.5 + camera.x, vh * 0.5 + camera.y)
-            * rotate(camera.rotation)
-            * scale(camera.zoom, camera.zoom)
-            * translate(-vw * 0.5, -vh * 0.5);
-        let world = base * cam;
+        let camera = if view.camera {
+            scene.camera.sampled(local_t)
+        } else {
+            zapper_core::Camera::default()
+        };
+        let cam = camera_matrix(project, &camera);
+        // Each shake or flip moves everything listed before it.
+        let moved = |inside: bool| {
+            scene
+                .effects
+                .iter()
+                .filter(|e| !view.editing && e.inside_camera == inside)
+                .filter_map(|e| effects::scene_motion(e, now))
+                .fold(Mat::IDENTITY, |all, m| m * all)
+        };
+        let world = base * moved(false) * cam * moved(true);
 
         if let Some(bg) = &scene.background {
             if let Some(color) = bg.color.as_deref().and_then(parse_hex) {
-                canvas.fill(SkColor::from_rgba8(color[0], color[1], color[2], 255));
+                paper(&mut canvas, SkColor::from_rgba8(color[0], color[1], color[2], 255));
             }
-            if let Some(pixmap) = self.background_for(bg, stage_w, stage_h, vw, vh) {
-                let bg_xform = if (camera.zoom - 1.0).abs() < 0.0001
-                    && camera.x.abs() < 0.0001
-                    && camera.y.abs() < 0.0001
-                    && camera.rotation.abs() < 0.0001
-                {
-                    Transform::identity()
+            // Most backgrounds are vector art. For zoomed shots, draw them with
+            // enough detail for the closest point of the whole scene, so one
+            // picture serves every frame.
+            let keys = if view.camera { scene.camera.keys.as_slice() } else { &[] };
+            let closest = keys.iter().map(|k| k.zoom).fold(camera.zoom, f32::max);
+            let detail = closest.ceil().clamp(1.0, MAX_BACKGROUND_DETAIL);
+            let detail = detail.min((4096.0 / stage_w.max(stage_h) as f32).max(1.0));
+            let (bg_w, bg_h) = (
+                (stage_w as f32 * detail) as u32,
+                (stage_h as f32 * detail) as u32,
+            );
+            if let Some(pixmap) = self.background_for(bg, local_t + self.idle, bg_w, bg_h, vw, vh) {
+                let (pad_x, pad_y) = background_pad(bg_w, bg_h, vw, vh);
+                let world = world * backdrop_matrix(bg, vw, vh);
+                let close = |a: f32, b: f32| (a - b).abs() < 0.0001;
+                let plain = detail == 1.0
+                    && close(world.a, base.a)
+                    && close(world.d, base.d)
+                    && close(world.b, 0.0)
+                    && close(world.c, 0.0)
+                    && close(world.tx, base.tx)
+                    && close(world.ty, base.ty);
+                let (x, y, quality, xform) = if plain {
+                    let (x, y) = (mx as i32 - pad_x as i32, my as i32 - pad_y as i32);
+                    (x, y, FilterQuality::Nearest, Transform::identity())
                 } else {
-                    to_transform(base * cam * scale(1.0 / sx.max(0.0001), 1.0 / sy.max(0.0001)))
+                    // Smooth edges in zoomed, panning and shaking shots.
+                    let m = world * scale(vw / bg_w as f32, vh / bg_h as f32);
+                    let (x, y) = (-(pad_x as i32), -(pad_y as i32));
+                    (x, y, FilterQuality::Bilinear, to_transform(m))
                 };
-                canvas.draw_pixmap(
-                    0,
-                    0,
-                    pixmap.as_ref().as_ref(),
-                    &PixmapPaint::default(),
-                    bg_xform,
-                    None,
-                );
+                let paint = PixmapPaint {
+                    quality,
+                    ..Default::default()
+                };
+                canvas.draw_pixmap(x, y, pixmap.as_ref().as_ref(), &paint, xform, None);
             }
         }
 
@@ -264,7 +474,7 @@ impl StageRenderer {
             }
         }
         for effect in &scene.effects {
-            if effect.visible_at(local_t) {
+            if effect.visible_at(local_t, scene.duration) {
                 items.push((effect.layer, items.len(), Item::Effect(effect)));
             }
         }
@@ -274,7 +484,8 @@ impl StageRenderer {
             match item {
                 Item::Prop(prop) => {
                     if let Some(clip) = self.prop_clip(&prop.asset_id) {
-                        let f = looped_frame(&clip, local_t * 24.0);
+                        let idle = if prop.attached { self.idle } else { 0.0 };
+                        let f = object_frame(&clip, local_t - prop.start + idle);
                         let (px, py, psx, psy, prot, pflip) =
                             prop.transform_at(local_t, scene.duration);
                         let (cx, cy) = self.prop_center(&prop.asset_id, &clip);
@@ -291,14 +502,20 @@ impl StageRenderer {
                                 palette.set_role(role.clone(), c);
                             }
                         }
-                        draw_clip(
-                            &mut canvas,
-                            &clip,
-                            f,
-                            world * m,
-                            prop.opacity,
-                            &palette,
-                        );
+                        let place = world * m;
+                        // Furniture that stands still is drawn once.
+                        let still = prop.motion.is_none() && mixes_plainly(&clip, f);
+                        let key = still.then(|| {
+                            let size = (canvas.width(), canvas.height(), prop.opacity);
+                            format!("{}|{f}|{place:?}|{size:?}|{:?}", prop.asset_id, prop.colors)
+                        });
+                        let draw = |canvas: &mut Pixmap| {
+                            draw_clip(canvas, &clip, f, place, prop.opacity, &palette);
+                        };
+                        match key {
+                            Some(key) => self.furniture.draw(&mut canvas, key, draw),
+                            None => draw(&mut canvas),
+                        }
                     }
                 }
                 Item::Actor(actor) => {
@@ -309,12 +526,18 @@ impl StageRenderer {
                         local_t,
                         scene.duration,
                         world,
-                        base * translate(camera.x, camera.y) * scale(camera.zoom, camera.zoom),
                     );
+                }
+                Item::Effect(effect) if effect.scripted().is_some() => {
+                    use zapper_core::ScriptedEffect::{FadeIn, FadeOut};
+                    let fade = matches!(effect.scripted(), Some(FadeIn | FadeOut));
+                    if !(view.editing && fade) {
+                        effects::draw(&mut canvas, effect, now, world);
+                    }
                 }
                 Item::Effect(effect) => {
                     if let Some(clip) = self.effect_clip(&effect.asset_id) {
-                        let f = looped_frame(&clip, local_t * 24.0);
+                        let f = object_frame(&clip, local_t - effect.start);
                         let mut m = translate(effect.x, effect.y)
                             * rotate(effect.rotation)
                             * scale(effect.scale, effect.scale);
@@ -347,11 +570,16 @@ impl StageRenderer {
                 if !speech.show_bubble || speech.text.trim().is_empty() {
                     continue;
                 }
-                let bubble = auto_bubble(actor, speech);
+                let bubble = auto_bubble(actor, speech, local_t, scene.duration);
                 self.draw_bubble(&mut canvas, &bubble, world);
             }
         }
 
+        for effect in &scene.effects {
+            if effect.visible_at(local_t, scene.duration) {
+                effects::recolor(&mut canvas, effect);
+            }
+        }
         canvas
     }
 
@@ -363,7 +591,6 @@ impl StageRenderer {
         scene_t: f32,
         scene_duration: f32,
         world: Mat,
-        _bubble_world: Mat,
     ) {
         let Some(character) = project.character(&actor.character_id) else {
             return;
@@ -376,44 +603,51 @@ impl StageRenderer {
             return;
         }
 
-        let faces = resolve_face_states(
-            &self.catalog,
-            Some(character.bodyshape.as_str()),
-            &pose.action_id,
-            pose.facial_id.as_deref(),
-        );
-        let cached = self.character_assets(character, &pose.action_id, &faces);
+        let cached = self.character_assets(character, &pose, actor.look_at_camera);
         let palette = Palette::for_character(&self.catalog, character);
-        let (ax, ay, ascale, arot, aflip) = actor.transform_at(local_t, scene_duration);
-        let ground = match actor.anchor {
-            zapper_core::ActorAnchor::Feet => cached.ground,
-            zapper_core::ActorAnchor::Origin => 0.0,
-        };
-        let mut m = translate(ax, ay)
-            * rotate(arot)
-            * scale(ascale.max(0.01), ascale.max(0.01))
-            * translate(0.0, -ground);
-        if aflip {
-            m = m * scale(-1.0, 1.0);
+        let m = actor_place(actor, cached.ground, local_t, scene_duration);
+        let drawn = self.drawn_pose(actor, &pose, local_t);
+        render_character(canvas, &cached.assets, &palette, world * m, &drawn, actor.opacity);
+    }
+
+    fn drawn_pose(&self, actor: &zapper_core::Actor, pose: &zapper_core::ActorPose, t: f32) -> Pose {
+        Pose {
+            frame: (pose.action_time * 24.0 + 0.001).floor().max(0.0) as usize,
+            looped: pose.looped,
+            loudness: self.loudness(actor, t),
         }
-        // Action clips with a `stop()` frame script hold their final pose
-        // instead of looping (sad/cry/taunt hold; walk/excited loop).
-        let frame = match cached.assets.action_stop {
-            Some(stop) => ((pose.action_time * 24.0).floor() as usize).min(stop as usize),
-            None => pose.action_frame as usize,
+    }
+
+    /// Where the parts of a modular character are at a moment of its scene.
+    pub fn anatomy(&mut self, project: &Project, actor: &zapper_core::Actor, t: f32) -> Option<Anatomy> {
+        let character = project.character(&actor.character_id)?;
+        if character.kind == CharacterKind::Prebuilt {
+            return None;
+        }
+        let t = (t - actor.start).max(0.0);
+        let pose = zapper_core::evaluate_actor(actor, &self.catalog, character, t);
+        let cached = self.character_assets(character, &pose, actor.look_at_camera);
+        let place = actor_place(actor, cached.ground, t, t.max(0.0001));
+        let drawn = self.drawn_pose(actor, &pose, t);
+        let assets = &cached.assets;
+        let boxes = assets.boxes(&drawn);
+        Some(Anatomy {
+            parts: boxes.into_iter().map(|(k, b)| (k, transform_box(place, b))).collect(),
+            neck: place * assets.neck(&drawn)?,
+            fixed: assets.head.iter().filter(|p| p.fixed).map(|p| p.category.clone()).collect(),
+        })
+    }
+
+    /// How loud a character's voice is right now, from 0 to 100.
+    fn loudness(&self, actor: &zapper_core::Actor, local_t: f32) -> f32 {
+        let Some(speech) = actor.speech_at(local_t) else {
+            return 0.0;
         };
-        // Head part clips keep their own looping timelines after the body
-        // action holds on its `stop()` frame (the cry mouth keeps sobbing).
-        let head_frame = (pose.action_time * 24.0).floor().max(0.0) as usize;
-        render_character(
-            canvas,
-            &cached.assets,
-            &palette,
-            world * m,
-            frame,
-            head_frame,
-            actor.opacity,
-        );
+        let age = (local_t - speech.time).max(0.0);
+        match self.voices.get(&speech.voice_key()) {
+            Some(levels) => levels.get((age * VOICE_RATE) as usize).copied().unwrap_or(0.0),
+            None => babble(age, speech.duration),
+        }
     }
 
     fn draw_prebuilt_actor(
@@ -443,62 +677,177 @@ impl StageRenderer {
         let Some(clip) = self.load_clip(&path) else {
             return;
         };
-        let f = if clip.frame_rate > 0.0 {
-            (pose.action_time * clip.frame_rate) as usize
-        } else {
-            pose.action_frame as usize
+        let len = clip.frames.len().max(1);
+        // The classic player advanced every clip one frame per 24 fps tick.
+        let running = (pose.action_time * 24.0 + 0.001).floor().max(0.0) as usize;
+        let f = match clip.stop_frame {
+            Some(stop) => running.min(stop as usize).min(len - 1),
+            None if pose.looped => running % len,
+            None => running.min(len - 1),
         };
-        let f = if f >= clip.frames.len() {
-            if clip.frames.is_empty() {
-                0
-            } else {
-                f % clip.frames.len()
-            }
-        } else {
-            f
-        };
-        let ground = crate::character::clip_bounds(&clip, Mat::IDENTITY)
-            .map(|b| b.3)
-            .unwrap_or(crate::character::DEFAULT_GROUND);
+        let ground = prebuilt_ground(&clip);
         let ground = match actor.anchor {
             zapper_core::ActorAnchor::Feet => ground,
             zapper_core::ActorAnchor::Origin => 0.0,
         };
-        let (ax, ay, ascale, arot, aflip) = actor.transform_at(local_t, scene_duration);
+        let (ax, ay, width, height, arot, aflip) = actor.transform_at(local_t, scene_duration);
         let mut m = translate(ax, ay)
             * rotate(arot)
-            * scale(ascale.max(0.01), ascale.max(0.01))
+            * scale(width, height)
             * translate(0.0, -ground);
         if aflip {
             m = m * scale(-1.0, 1.0);
         }
         let xform = world * m;
         let palette = Palette::for_character(&catalog, character);
-        draw_clip(canvas, &clip, f, xform, actor.opacity, &palette);
+        let (frames, nodes) = match &clip.flipped {
+            Some(art) if aflip => (&art.frames, &art.nodes),
+            _ => (&clip.frames, &clip.nodes),
+        };
+        let Some(ops) = frames.get(f).map(|f| f.ops.as_slice()) else {
+            return;
+        };
+        let alpha = actor.opacity;
 
-        // Facial clips replace the head and are authored in head-local space.
-        if let Some(facial) = self.prebuilt_facial(&catalog, &pb.id, pose.facial_id.as_deref()) {
-            let head = clip
-                .nodes
-                .get(f)
-                .or_else(|| clip.nodes.first())
-                .and_then(|n| n.get("theHead"))
-                .map(|n| n.matrix)
-                .unwrap_or(Mat::IDENTITY);
-            let ff = if facial.frame_rate > 0.0 {
-                (pose.action_time * facial.frame_rate) as usize
-            } else {
-                0
-            };
-            draw_clip(
-                canvas,
-                &facial,
-                looped_frame(&facial, ff as f32),
-                xform * head,
-                actor.opacity,
-                &palette,
-            );
+        // A facial clip takes the place of the built-in head: same position and
+        // same depth, so arms raised in front of the face stay in front.
+        let facial = self.prebuilt_facial(&catalog, &pb.id, pose.facial_id.as_deref());
+        let slot = ops.iter().position(|op| op.default_head);
+        let (Some(facial), Some(slot)) = (facial, slot) else {
+            draw_ops(canvas, ops, &clip.images, xform, alpha, &palette);
+            return;
+        };
+        let head = nodes
+            .get(f)
+            .and_then(|n| n.get("theHead"))
+            .map(|n| n.matrix)
+            .unwrap_or(Mat::IDENTITY);
+        // Replacement heads keep their own size however the body is scaled.
+        let (hx, hy) = (head.a.hypot(head.b), head.c.hypot(head.d));
+        let head = head * scale(1.0 / hx.max(0.01), 1.0 / hy.max(0.01));
+
+        let body = |ops| Section::new(ops, &clip.images, xform);
+        let face = looped_frame(&facial, running as f32);
+        let mut drawing = Vec::new();
+        for run in ops[..slot].chunk_by(|a, b| a.default_head == b.default_head) {
+            drawing.push(body(run));
         }
+        if let Some(face) = facial.frames.get(face) {
+            drawing.push(Section::new(&face.ops, &facial.images, xform * head));
+        }
+        for run in ops[slot..].chunk_by(|a, b| a.default_head == b.default_head) {
+            if !run[0].default_head {
+                drawing.push(body(run));
+            }
+        }
+        draw_sections(canvas, &drawing, alpha, &palette);
+    }
+
+    /// On-screen box of an object, in stage units after the camera.
+    ///
+    /// This measures the artwork actually drawn at `local_t`, so selecting and
+    /// clicking work for moving objects and zoomed cameras.
+    pub fn object_bounds(
+        &mut self,
+        project: &Project,
+        scene: &Scene,
+        object: StageObject,
+        local_t: f32,
+    ) -> Option<[f32; 4]> {
+        let (m, art) = self.object_art(project, scene, object, local_t)?;
+        let cam = camera_matrix(project, &scene.camera.sampled(local_t));
+        Some(transform_box(cam * m, art))
+    }
+
+    /// The corners of an object's own box before the camera, clockwise from its
+    /// top left. The box turns with the object.
+    pub fn object_corners(
+        &mut self,
+        project: &Project,
+        scene: &Scene,
+        object: StageObject,
+        local_t: f32,
+    ) -> Option<[(f32, f32); 4]> {
+        let (m, (x0, y0, x1, y1)) = self.object_art(project, scene, object, local_t)?;
+        let mut corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| m.apply(x, y));
+        if m.a * m.d - m.b * m.c < 0.0 {
+            // Mirrored art; keep the corners clockwise on screen.
+            corners.swap(0, 1);
+            corners.swap(2, 3);
+        }
+        Some(corners)
+    }
+
+    fn object_art(
+        &mut self,
+        project: &Project,
+        scene: &Scene,
+        object: StageObject,
+        local_t: f32,
+    ) -> Option<(Mat, (f32, f32, f32, f32))> {
+        Some(match object {
+            StageObject::Actor(actor) => {
+                let character = project.character(&actor.character_id)?;
+                let t = (local_t - actor.start).max(0.0);
+                let pose = zapper_core::evaluate_actor(actor, &self.catalog, character, t);
+                let (x, y, w, h, rot, flip) = actor.transform_at(t, scene.duration);
+                let (art, ground) = if character.kind == CharacterKind::Prebuilt {
+                    let catalog = self.catalog.clone();
+                    let pb = catalog.prebuilt(character.prebuilt_id.as_deref()?)?;
+                    let file = prebuilt_action_file(&catalog, &pb.id, &pose.action_id)?;
+                    let path = self
+                        .store
+                        .prebuilt_char_action(&catalog.id, &pb.folder, &file);
+                    let clip = self.load_clip(&path)?;
+                    (art_bounds(&clip)?, prebuilt_ground(&clip))
+                } else {
+                    let cached = self.character_assets(character, &pose, false);
+                    (character_bounds(&cached.assets, &Pose::default())?, cached.ground)
+                };
+                let ground = match actor.anchor {
+                    zapper_core::ActorAnchor::Feet => ground,
+                    zapper_core::ActorAnchor::Origin => 0.0,
+                };
+                let m = translate(x, y)
+                    * rotate(rot)
+                    * scale(if flip { -w } else { w }, h)
+                    * translate(0.0, -ground);
+                (m, art)
+            }
+            StageObject::Prop(prop) => {
+                let clip = self.prop_clip(&prop.asset_id)?;
+                let (cx, cy) = self.prop_center(&prop.asset_id, &clip);
+                let (x, y, sx, sy, rot, flip) = prop.transform_at(local_t, scene.duration);
+                let m = translate(x, y)
+                    * rotate(rot)
+                    * scale(if flip { -sx } else { sx }, sy)
+                    * translate(-cx, -cy);
+                (m, crate::character::clip_bounds(&clip, Mat::IDENTITY)?)
+            }
+            StageObject::Effect(effect) => {
+                let clip = self.effect_clip(&effect.asset_id)?;
+                let m = translate(effect.x, effect.y)
+                    * rotate(effect.rotation)
+                    * scale(effect.scale, effect.scale);
+                (m, crate::character::clip_bounds(&clip, Mat::IDENTITY)?)
+            }
+            StageObject::Bubble(b) => (Mat::IDENTITY, (b.x, b.y, b.x + b.w, b.y + b.h)),
+            StageObject::Backdrop => {
+                let bg = scene.background.as_ref()?;
+                let (vw, vh) = (project.width as f32, project.height as f32);
+                (backdrop_matrix(bg, vw, vh), (0.0, 0.0, vw, vh))
+            }
+            StageObject::BackdropPart(depth) => {
+                let bg = scene.background.as_ref()?;
+                let (vw, vh) = (project.width as f32, project.height as f32);
+                let clip = self.backdrop_clip(bg)?;
+                let place = part_matrix(&clip, depth, bg.parts.get(&depth))?;
+                let frame = clip.frames.get(object_frame(&clip, local_t + self.idle))?;
+                let art = piece_bounds(frame, depth).or_else(|| usual_bounds(&clip, depth))?;
+                let m = backdrop_matrix(bg, vw, vh) * translate(0.0, -backdrop_offset(vh));
+                (m * place, art)
+            }
+        })
     }
 
     fn prebuilt_facial(
@@ -538,48 +887,57 @@ impl StageRenderer {
     fn character_assets(
         &mut self,
         character: &Character,
-        action: &str,
-        faces: &BTreeMap<String, String>,
+        pose: &zapper_core::ActorPose,
+        look_at_camera: bool,
     ) -> CachedCharacter {
-        let mut key = format!(
-            "{}|{}|{}",
-            character.id, character.bodyshape, action
-        );
-        for (cat, part) in &character.parts {
-            key.push('|');
-            key.push_str(cat);
-            key.push('=');
-            key.push_str(&part.id);
-            key.push('#');
-            key.push_str(&part.state);
-        }
-        for (cat, state) in faces {
-            key.push('|');
-            key.push_str(cat);
-            key.push('=');
-            key.push_str(state);
-        }
+        let shape = Some(character.bodyshape.as_str());
+        let doing = Performance {
+            action: &pose.action_id,
+            faces: resolve_face_states(
+                &self.catalog,
+                shape,
+                &pose.action_id,
+                pose.facial_id.as_deref(),
+            ),
+            look_at_camera,
+            speaking: pose.speaking,
+        };
+        // Everything that decides which files are used and how they are placed.
+        // Colours are applied while drawing.
+        let design = format!("{}{:?}{:?}", character.bodyshape, character.parts, character.figure);
+        let key = format!("{design}{doing:?}");
         if let Some(c) = self.characters.get(&key) {
             return c.clone();
         }
-        let assets = load_character_assets(
-            &self.store,
-            &self.catalog,
-            &self.clips,
-            character,
-            action,
-            faces,
-        );
-        let ground = character_ground(&assets);
-        let entry = CachedCharacter {
-            assets: Arc::new(assets),
-            ground,
+        let load = |doing: &Performance| {
+            load_character_assets(&self.store, &self.catalog, &self.clips, character, doing)
         };
+        let assets = Arc::new(load(&doing));
+        // The feet of the first pose, so a change of action does not move the
+        // character up or down.
+        let ground = match self.grounds.get(&design) {
+            Some(ground) => *ground,
+            None => {
+                let shape = self.catalog.bodyshape(&character.bodyshape);
+                let action = shape.map_or("stand", |s| s.default_action.as_str());
+                let ground = character_ground(&load(&Performance { action, ..Default::default() }));
+                self.grounds.insert(design, ground);
+                ground
+            }
+        };
+        let entry = CachedCharacter { assets, ground };
         if self.characters.len() > 256 {
             self.characters.clear();
+            self.grounds.clear();
         }
         self.characters.insert(key, entry.clone());
         entry
+    }
+
+    /// Tell the renderer how loud each voice is, 24 times a second, so mouths
+    /// can follow it. See [`VoiceLevels`].
+    pub fn set_voice_levels(&mut self, levels: Arc<VoiceLevels>) {
+        self.voices = levels;
     }
 
     fn prop_center(&mut self, asset_id: &str, clip: &Clip) -> (f32, f32) {
@@ -626,7 +984,7 @@ impl StageRenderer {
         if let Some(c) = self.prebuilt.get(path) {
             return Some(c.clone());
         }
-        let clip = self.clips.load(path).ok()?;
+        let clip = self.clips.load_animated(path).ok()?;
         if self.prebuilt.len() > 512 {
             self.prebuilt.clear();
         }
@@ -647,157 +1005,153 @@ impl StageRenderer {
         Some(pixmap)
     }
 
+    /// The art file of a backdrop.
+    fn backdrop_path(&self, bg: &SceneBackground) -> Option<PathBuf> {
+        let in_theme = |e: &&zapper_core::AssetEntry| e.id == bg.asset_id;
+        let own = bg.file.as_deref().filter(|f| !f.is_empty());
+        own.and_then(|file| self.resolve_background_path(file, &bg.asset_id))
+            .or_else(|| {
+                let catalog = &self.catalog;
+                let entry = (!bg.asset_id.is_empty())
+                    .then(|| {
+                        let composite = catalog.composites.iter().find(in_theme);
+                        composite.or_else(|| catalog.backgrounds.iter().find(in_theme))
+                    })
+                    .flatten();
+                let file = entry.map_or("", |e| e.file.as_str());
+                self.resolve_background_path(file, &bg.asset_id)
+            })
+    }
+
+    fn backdrop_clip(&mut self, bg: &SceneBackground) -> Option<Arc<Clip>> {
+        let path = self.backdrop_path(bg)?;
+        let vector = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("swf"));
+        vector.then(|| self.load_clip(&path)).flatten()
+    }
+
+    /// The drawing of the backdrop that is seen at a point of the scene.
+    pub fn backdrop_at(
+        &mut self,
+        project: &Project,
+        scene: &Scene,
+        (x, y): (f32, f32),
+        local_t: f32,
+    ) -> Option<BackdropSpot> {
+        let bg = scene.background.as_ref()?;
+        let (vw, vh) = (project.width as f32, project.height as f32);
+        let Some(clip) = self.backdrop_clip(bg) else {
+            return Some(BackdropSpot::Whole);
+        };
+        let place = backdrop_matrix(bg, vw, vh) * translate(0.0, -backdrop_offset(vh));
+        let frame = clip.frames.get(object_frame(&clip, local_t + self.idle))?;
+        for piece in frame.pieces.iter().rev() {
+            let change = bg.parts.get(&piece.depth);
+            if change.is_some_and(|c| c.removed) {
+                continue;
+            }
+            let Some(m) = part_matrix(&clip, piece.depth, change) else { continue };
+            let ops = &frame.ops[piece.start..piece.end];
+            let Some(art) = ops_bounds(ops, place * m) else { continue };
+            if x < art.0 || x > art.2 || y < art.1 || y > art.3 {
+                continue;
+            }
+            // The art itself counts, not the box around it.
+            let mut dot = Pixmap::new(3, 3).expect("pixmap");
+            let here = translate(1.5 - x, 1.5 - y) * place * m;
+            draw_ops(&mut dot, ops, &clip.images, here, 1.0, &Palette::default());
+            if dot.pixels().iter().all(|p| p.alpha() < 40) {
+                continue;
+            }
+            let size = usual_bounds(&clip, piece.depth).unwrap_or(art);
+            let wide = size.2.min(vw) - size.0.max(0.0);
+            let high = size.3.min(vh) - size.1.max(0.0);
+            // Walls and skies are the backdrop itself.
+            return Some(if wide > vw * 0.85 && high > vh * 0.55 {
+                BackdropSpot::Whole
+            } else {
+                BackdropSpot::Part(piece.depth)
+            });
+        }
+        Some(BackdropSpot::Whole)
+    }
+
+    /// The scene's backdrop `t` seconds into the scene, with [`BLEED`] around it.
     fn background_for(
         &mut self,
         bg: &SceneBackground,
+        t: f32,
         stage_w: u32,
         stage_h: u32,
         vw: f32,
         vh: f32,
     ) -> Option<Arc<Pixmap>> {
-        let colors_key = bg
-            .colors
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let cache_key = format!("{}|{}:{}x{}", bg.asset_id, colors_key, stage_w, stage_h);
-        if let Some(p) = self.backgrounds.get(&cache_key) {
+        let in_theme = |e: &&zapper_core::AssetEntry| e.id == bg.asset_id;
+        let entry = (!bg.asset_id.is_empty())
+            .then(|| {
+                let composite = self.catalog.composites.iter().find(in_theme);
+                composite.or_else(|| self.catalog.backgrounds.iter().find(in_theme))
+            })
+            .flatten();
+        let thumb = entry.and_then(|e| e.thumb.clone());
+        let path = self.backdrop_path(bg);
+        let is_clip = path
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|e| e.eq_ignore_ascii_case("swf"));
+        let clip = path.as_deref().filter(|_| is_clip).and_then(|p| self.load_clip(p));
+        // Many backgrounds move: flags wave, crowds cheer, lights flicker.
+        let frame = clip.as_deref().map_or(0, |clip| object_frame(clip, t));
+
+        let mut key = format!("{}|{:?}|{frame}:{stage_w}x{stage_h}", bg.asset_id, path);
+        for (role, hex) in &bg.colors {
+            key.push_str(&format!("|{role}={hex}"));
+        }
+        if !bg.parts.is_empty() {
+            key.push_str(&format!("|{:?}", bg.parts));
+        }
+        if let Some(p) = self.backgrounds.get(&key) {
             return Some(p.clone());
         }
-        let mut palette = Palette::default();
-        for (role, hex) in &bg.colors {
-            if let Some(c) = parse_hex(hex) {
-                palette.set_role(role.clone(), c);
-            }
-        }
-        let entry_file = self
-            .catalog
-            .composites
-            .iter()
-            .find(|e| e.id == bg.asset_id)
-            .or_else(|| self.catalog.backgrounds.iter().find(|e| e.id == bg.asset_id))
-            .map(|e| e.file.clone());
-        let entry_thumb = self
-            .catalog
-            .composites
-            .iter()
-            .find(|e| e.id == bg.asset_id)
-            .or_else(|| self.catalog.backgrounds.iter().find(|e| e.id == bg.asset_id))
-            .and_then(|e| e.thumb.clone());
-        let composite = bg
-            .composite
-            .clone()
-            .filter(|c| !c.background.is_empty() || !c.layers.is_empty())
-            .or_else(|| {
-                self.catalog
-                    .composites
-                    .iter()
-                    .find(|e| e.id == bg.asset_id)
-                    .and_then(|e| e.composite.clone())
-            });
 
-        let mut pixmap = Pixmap::new(stage_w.max(1), stage_h.max(1)).expect("pixmap");
-        pixmap.fill(SkColor::TRANSPARENT);
-        let sx = stage_w as f32 / vw;
-        let sy = stage_h as f32 / vh;
-
-        let mut drew = false;
-        if let Some(composite) = composite {
-            let bg_file = composite.background.clone();
-            if !bg_file.is_empty() {
-                if let Some(path) = self
-                    .store
-                    .resolve_theme_asset(&self.catalog.id, AssetKind::Background, &bg_file)
-                {
-                    if let Some(p) = self.render_background_file(&path, stage_w, stage_h, vh, &palette) {
-                        pixmap.draw_pixmap(
-                            0,
-                            0,
-                            p.as_ref().as_ref(),
-                            &PixmapPaint::default(),
-                            Transform::identity(),
-                            None,
-                        );
-                        drew = true;
-                    }
+        let (pad_x, pad_y) = background_pad(stage_w, stage_h, vw, vh);
+        let mut pixmap = Pixmap::new(stage_w + 2 * pad_x, stage_h + 2 * pad_y).expect("pixmap");
+        let picture = path.filter(|_| clip.is_none()).or_else(|| thumb.map(PathBuf::from));
+        if let Some(clip) = clip {
+            let mut palette = Palette::default();
+            for (role, hex) in &bg.colors {
+                if let Some(c) = parse_hex(hex) {
+                    palette.set_role(role.clone(), c);
                 }
             }
-            for layer in &composite.layers {
-                let Some(path) = self
-                    .store
-                    .resolve_theme_asset(&self.catalog.id, AssetKind::Prop, &layer.file)
-                else {
-                    continue;
-                };
-                let Some(clip) = self.load_clip(&path) else {
-                    continue;
-                };
-                let mut m = translate(layer.x, layer.y)
-                    * rotate(layer.rotation)
-                    * scale(
-                        layer.scale_x * if layer.face < 0 { -1.0 } else { 1.0 },
-                        layer.scale_y,
-                    );
-                if layer.face == 0 {
-                    m = Mat::IDENTITY;
-                }
-                draw_clip(
-                    &mut pixmap,
-                    &clip,
-                    0,
-                    scale(sx, sy) * m,
-                    1.0,
-                    &palette,
-                );
-                drew = true;
+            // Background SWFs are authored at 550x360. The native Zapper stage
+            // shows them 1:1; GoAnimate screens crop instead of stretching:
+            // 354-high screens show the top, wide 310-high screens show the
+            // centered band (22px down).
+            let s = stage_w as f32 / vw;
+            let m = translate(pad_x as f32, pad_y as f32 - backdrop_offset(vh) * s) * scale(s, s);
+            if bg.parts.is_empty() {
+                draw_clip(&mut pixmap, &clip, frame, m, 1.0, &palette);
+            } else if let Some(art) = clip.frames.get(frame) {
+                let ops = rearranged(&clip, art, &bg.parts);
+                draw_ops(&mut pixmap, &ops, &clip.images, m, 1.0, &palette);
             }
-        }
-
-        if !drew {
-            if let Some(file) = bg.file.as_deref() {
-                if let Some(path) = self.resolve_background_path(file, bg.asset_id.as_str()) {
-                    if let Some(p) = self.render_background_file(&path, stage_w, stage_h, vh, &palette) {
-                        pixmap = (*p).clone();
-                        drew = true;
-                    }
-                }
-            }
-        }
-        if !drew {
-            if let Some(file) = entry_file {
-                if let Some(path) = self
-                    .store
-                    .resolve_theme_asset(&self.catalog.id, AssetKind::Background, &file)
-                {
-                    if let Some(p) = self.render_background_file(&path, stage_w, stage_h, vh, &palette) {
-                        pixmap = (*p).clone();
-                        drew = true;
-                    }
-                }
-            }
-        }
-        if !drew {
-            if let Some(thumb) = entry_thumb {
-                if let Some(img) = self.load_image(&PathBuf::from(thumb)) {
-                    pixmap = cover_pixmap(&img, stage_w, stage_h);
-                    drew = true;
-                }
-            }
-        }
-
-        if !drew {
-            if bg.asset_id.is_empty() && bg.file.is_none() {
-                return None;
-            }
+        } else if let Some(img) = picture.and_then(|p| self.load_image(&p)) {
+            let art = cover_pixmap(&img, stage_w, stage_h);
+            let (x, y) = (pad_x as i32, pad_y as i32);
+            let paint = PixmapPaint::default();
+            pixmap.draw_pixmap(x, y, art.as_ref(), &paint, Transform::identity(), None);
+        } else if bg.asset_id.is_empty() && bg.file.is_none() {
+            return None;
+        } else {
             pixmap.fill(SkColor::from_rgba8(214, 224, 235, 255));
         }
 
         let pixmap = Arc::new(pixmap);
-        if self.backgrounds.len() > 64 {
+        let bytes: usize = self.backgrounds.values().map(|p| p.data().len()).sum();
+        if bytes + pixmap.data().len() > MAX_BACKGROUND_BYTES {
             self.backgrounds.clear();
         }
-        self.backgrounds.insert(cache_key, pixmap.clone());
+        self.backgrounds.insert(key, pixmap.clone());
         Some(pixmap)
     }
 
@@ -821,41 +1175,6 @@ impl StageRenderer {
             })
     }
 
-    fn render_background_file(
-        &mut self,
-        path: &Path,
-        stage_w: u32,
-        stage_h: u32,
-        vh: f32,
-        palette: &Palette,
-    ) -> Option<Arc<Pixmap>> {
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext == "swf" {
-            let clip = self.load_clip(path)?;
-            let mut pm = Pixmap::new(stage_w.max(1), stage_h.max(1)).expect("pixmap");
-            // Background SWFs are authored at 550x360. The native Zapper stage
-            // shows them 1:1; GoAnimate screens crop instead of stretching:
-            // 354-high screens show the top, wide 310-high screens show the
-            // centered band (22px down).
-            let s = stage_w as f32 / 550.0;
-            let offset = if vh >= 359.5 { 0.0 } else { (354.0 - vh) * 0.5 };
-            let m = Mat {
-                a: s,
-                d: s,
-                ty: -offset * s,
-                ..Mat::IDENTITY
-            };
-            draw_clip(&mut pm, &clip, 0, m, 1.0, palette);
-            Some(Arc::new(pm))
-        } else {
-            let img = self.load_image(path)?;
-            Some(Arc::new(cover_pixmap(&img, stage_w, stage_h)))
-        }
-    }
-
     // -- Bubbles ---------------------------------------------------------
 
     fn draw_bubble(&mut self, canvas: &mut Pixmap, bubble: &Bubble, world: Mat) {
@@ -866,19 +1185,21 @@ impl StageRenderer {
         let text_color = hex_color(&bubble.text_color, [32, 36, 43, 255]);
         let m = world * translate(bubble.x, bubble.y);
         let matrix = to_transform(m);
-        let s = m.scale_factor();
 
         let mut builder = PathBuilder::new();
+        // Tails and the like are shapes of their own. In one path they would
+        // cut holes wherever their outline runs against the body's.
         let mut extra: Vec<tiny_skia::Path> = Vec::new();
         match bubble.kind {
             BubbleKind::Speech => {
                 rounded_rect(&mut builder, 1.5, 1.5, w - 3.0, h - 3.0, (h * 0.24).min(24.0));
                 let tail_y = bubble.tail_y.max(10.0);
                 let tx = w * 0.5 + bubble.tail_x;
-                builder.move_to(w * 0.5 - 15.0, h - 4.0);
-                builder.line_to(tx, h + tail_y);
-                builder.line_to(w * 0.5 + 13.0, h - 4.0);
-                builder.close();
+                extra.extend(triangle(
+                    (w * 0.5 - 15.0, h - 4.0),
+                    (tx, h + tail_y),
+                    (w * 0.5 + 13.0, h - 4.0),
+                ));
             }
             BubbleKind::Thought => {
                 builder.push_oval(
@@ -902,10 +1223,12 @@ impl StageRenderer {
                 starburst(&mut builder, w, h, 18, 0.78);
                 let tail_y = bubble.tail_y.max(8.0);
                 let tx = w * 0.5 + bubble.tail_x;
-                builder.move_to(w * 0.5 - 12.0, h - 4.0);
-                builder.line_to(tx, h + tail_y);
-                builder.line_to(w * 0.5 + 12.0, h - 4.0);
-                builder.close();
+                // The burst's edge is ragged, so start well inside it.
+                extra.extend(triangle(
+                    (w * 0.5 - 12.0, h * 0.8),
+                    (tx, h + tail_y),
+                    (w * 0.5 + 12.0, h * 0.8),
+                ));
             }
             BubbleKind::Caption => {
                 builder.push_rect(tiny_skia::Rect::from_ltrb(1.0, 1.0, w - 1.0, h - 1.0).unwrap());
@@ -914,15 +1237,13 @@ impl StageRenderer {
                 let board_h = (h - 12.0).max(20.0);
                 rounded_rect(&mut builder, 2.0, 2.0, w - 4.0, board_h, 6.0);
                 let post_w = (w * 0.045).max(5.0);
-                builder.push_rect(
-                    tiny_skia::Rect::from_ltrb(
-                        w * 0.5 - post_w * 0.5,
-                        board_h,
-                        w * 0.5 + post_w * 0.5,
-                        h,
-                    )
-                    .unwrap(),
+                let post = tiny_skia::Rect::from_ltrb(
+                    w * 0.5 - post_w * 0.5,
+                    board_h,
+                    w * 0.5 + post_w * 0.5,
+                    h,
                 );
+                extra.extend(post.map(PathBuilder::from_rect));
             }
             BubbleKind::Blank => {}
         }
@@ -932,9 +1253,9 @@ impl StageRenderer {
                 let mut paint = Paint::default();
                 paint.set_color(SkColor::from_rgba8(fill[0], fill[1], fill[2], fill[3]));
                 paint.anti_alias = true;
-                canvas.fill_path(&path, &paint, FillRule::Winding, matrix, None);
+                // In bubble units; the matrix scales it along with the shape.
                 let mut stroke = Stroke::default();
-                stroke.width = (2.0 * s).max(1.0);
+                stroke.width = 4.0;
                 stroke.line_join = LineJoin::Round;
                 let mut sp = Paint::default();
                 sp.set_color(SkColor::from_rgba8(
@@ -944,10 +1265,13 @@ impl StageRenderer {
                     outline[3],
                 ));
                 sp.anti_alias = true;
-                canvas.stroke_path(&path, &sp, &stroke, matrix, None);
-                for p in &extra {
-                    canvas.fill_path(p, &paint, FillRule::Winding, matrix, None);
+                // Filling last hides the lines where body and tail overlap, so
+                // they read as one shape.
+                for p in std::iter::once(&path).chain(&extra) {
                     canvas.stroke_path(p, &sp, &stroke, matrix, None);
+                }
+                for p in std::iter::once(&path).chain(&extra) {
+                    canvas.fill_path(p, &paint, FillRule::Winding, matrix, None);
                 }
             }
         }
@@ -976,8 +1300,14 @@ impl StageRenderer {
     }
 }
 
-fn auto_bubble(actor: &zapper_core::Actor, speech: &SpeechCue) -> Bubble {
-    let scale = actor.scale.max(0.2);
+fn auto_bubble(
+    actor: &zapper_core::Actor,
+    speech: &SpeechCue,
+    t: f32,
+    scene_duration: f32,
+) -> Bubble {
+    let (x, y, _, height, _, _) = actor.transform_at((t - actor.start).max(0.0), scene_duration);
+    let scale = height.max(0.2);
     let font_size = 17.0;
     let w = 230.0;
     let approx_lines = ((speech.text.chars().count() as f32 * font_size * 0.52) / (w - 24.0))
@@ -992,8 +1322,8 @@ fn auto_bubble(actor: &zapper_core::Actor, speech: &SpeechCue) -> Bubble {
             BubbleKind::Speech
         },
         text: speech.text.clone(),
-        x: actor.x - w * 0.5,
-        y: actor.y - 148.0 * scale - h,
+        x: x - w * 0.5,
+        y: y - 148.0 * scale - h,
         w,
         h,
         color: "#FFFFFF".into(),
@@ -1006,6 +1336,192 @@ fn auto_bubble(actor: &zapper_core::Actor, speech: &SpeechCue) -> Bubble {
         tail_y: 34.0,
         layer: 1000,
         hidden: false,
+    }
+}
+
+fn triangle(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Option<tiny_skia::Path> {
+    let mut path = PathBuilder::new();
+    path.move_to(a.0, a.1);
+    path.line_to(b.0, b.1);
+    path.line_to(c.0, c.1);
+    path.close();
+    path.finish()
+}
+
+/// An object that can be measured with [`StageRenderer::object_bounds`].
+#[derive(Clone, Copy, Debug)]
+pub enum StageObject<'a> {
+    Actor(&'a zapper_core::Actor),
+    Prop(&'a PropObject),
+    Effect(&'a EffectObject),
+    Bubble(&'a Bubble),
+    /// The whole backdrop.
+    Backdrop,
+    /// One of the drawings in it, by its depth.
+    BackdropPart(u16),
+}
+
+/// What is at a point of the backdrop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackdropSpot {
+    /// The wall, the sky, or a picture without separate drawings.
+    Whole,
+    Part(u16),
+}
+
+/// Where a backdrop that was moved, resized or mirrored goes.
+fn backdrop_matrix(bg: &SceneBackground, vw: f32, vh: f32) -> Mat {
+    let size = bg.scale.max(0.01);
+    let (cx, cy) = (vw * 0.5, vh * 0.5);
+    translate(cx + bg.x, cy + bg.y)
+        * scale(if bg.flip { -size } else { size }, size)
+        * translate(-cx, -cy)
+}
+
+/// How much of the top of the art is cut off on this stage.
+fn backdrop_offset(vh: f32) -> f32 {
+    if vh >= 359.5 {
+        0.0
+    } else {
+        (354.0 - vh) * 0.5
+    }
+}
+
+type Box4 = (f32, f32, f32, f32);
+
+fn piece_bounds(frame: &ClipFrame, depth: u16) -> Option<Box4> {
+    let piece = frame.pieces.iter().find(|p| p.depth == depth)?;
+    ops_bounds(&frame.ops[piece.start..piece.end], Mat::IDENTITY)
+}
+
+/// The box of a drawing when it is first seen. Size and angle are around its
+/// middle, so animated art does not wobble.
+fn usual_bounds(clip: &Clip, depth: u16) -> Option<Box4> {
+    clip.frames.iter().find_map(|f| piece_bounds(f, depth))
+}
+
+/// What a change does to a drawing, in the space of the backdrop's art.
+fn part_matrix(clip: &Clip, depth: u16, change: Option<&BackdropPart>) -> Option<Mat> {
+    let b = usual_bounds(clip, depth)?;
+    let Some(c) = change else { return Some(Mat::IDENTITY) };
+    let (cx, cy) = ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5);
+    let size = c.scale.max(0.01);
+    Some(
+        translate(cx + c.x, cy + c.y)
+            * rotate(c.rotation)
+            * scale(if c.flip { -size } else { size }, size)
+            * translate(-cx, -cy),
+    )
+}
+
+/// One frame of a backdrop with its drawings where they were moved to.
+fn rearranged(clip: &Clip, frame: &ClipFrame, parts: &BTreeMap<u16, BackdropPart>) -> Vec<DrawOp> {
+    let mut ops = frame.ops.clone();
+    for piece in frame.pieces.iter().rev() {
+        let Some(change) = parts.get(&piece.depth) else { continue };
+        if change.removed {
+            ops.drain(piece.start..piece.end);
+        } else if let Some(m) = part_matrix(clip, piece.depth, Some(change)) {
+            for op in &mut ops[piece.start..piece.end] {
+                op.matrix = m * op.matrix;
+            }
+        }
+    }
+    ops
+}
+
+/// Pixels of [`BLEED`] around a background of the given size.
+fn background_pad(w: u32, h: u32, vw: f32, vh: f32) -> (u32, u32) {
+    let pad = |px: u32, units: f32| (BLEED * px as f32 / units).round() as u32;
+    (pad(w, vw), pad(h, vh))
+}
+
+/// Where a character's own space is in the scene.
+fn actor_place(actor: &zapper_core::Actor, ground: f32, local_t: f32, scene_duration: f32) -> Mat {
+    let (x, y, width, height, angle, flip) = actor.transform_at(local_t, scene_duration);
+    let ground = match actor.anchor {
+        zapper_core::ActorAnchor::Feet => ground,
+        zapper_core::ActorAnchor::Origin => 0.0,
+    };
+    translate(x, y)
+        * rotate(angle)
+        * scale(width, height)
+        * translate(0.0, -ground)
+        * scale(if flip { -1.0 } else { 1.0 }, 1.0)
+}
+
+/// The parts of a character in a scene. See [`StageRenderer::anatomy`].
+#[derive(Clone, Debug, Default)]
+pub struct Anatomy {
+    /// Box of each part, back to front: left, top, right, bottom.
+    pub parts: Vec<(String, [f32; 4])>,
+    /// Where the head is attached, without its own move and size.
+    pub neck: Mat,
+    /// Parts drawn in one piece with the face, which cannot be moved.
+    pub fixed: Vec<String>,
+}
+
+/// Where the camera puts each point of a scene, in stage units.
+pub fn camera_matrix(project: &Project, camera: &zapper_core::Camera) -> Mat {
+    let vw = project.width.max(1) as f32;
+    let vh = project.height.max(1) as f32;
+    translate(vw * 0.5 + camera.x, vh * 0.5 + camera.y)
+        * rotate(camera.rotation)
+        * scale(camera.zoom, camera.zoom)
+        * translate(-vw * 0.5, -vh * 0.5)
+}
+
+fn transform_box(m: Mat, (x0, y0, x1, y1): (f32, f32, f32, f32)) -> [f32; 4] {
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| m.apply(x, y));
+    let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for (x, y) in corners {
+        out[0] = out[0].min(x);
+        out[1] = out[1].min(y);
+        out[2] = out[2].max(x);
+        out[3] = out[3].max(y);
+    }
+    out
+}
+
+/// Bounds of a ready-made character, ignoring scraps its artist left far
+/// outside the visible stage.
+fn art_bounds(clip: &Clip) -> Option<(f32, f32, f32, f32)> {
+    const FAR: f32 = 600.0;
+    visible_ops(&clip.frames.first()?.ops)
+        .into_iter()
+        .filter_map(|op| ops_bounds(std::slice::from_ref(op), Mat::IDENTITY))
+        .filter(|b| b.0 < FAR && b.1 < FAR && b.2 > -FAR && b.3 > -FAR)
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+}
+
+/// Y of a ready-made character's feet.
+fn prebuilt_ground(clip: &Clip) -> f32 {
+    art_bounds(clip)
+        .map(|b| b.3)
+        .unwrap_or(crate::character::DEFAULT_GROUND)
+}
+
+/// Mouth movement for a voice that has not been made yet: syllables with short
+/// breaks, the same every time.
+fn babble(age: f32, duration: f32) -> f32 {
+    if age > duration {
+        return 0.0;
+    }
+    let syllable = (age * 14.0).sin().abs();
+    let phrase = 0.55 + 0.45 * (age * 2.3 + 1.0).sin();
+    syllable * phrase * 80.0
+}
+
+/// Frame of a prop or effect `age` seconds after it appeared. Clips that stop
+/// themselves, such as fades and closing doors, play once and hold.
+fn object_frame(clip: &Clip, age: f32) -> usize {
+    // Tolerate rounding: times are multiples of 1/24 s.
+    let running = age * 24.0 + 0.001;
+    match clip.stop_frame {
+        Some(stop) => (running.max(0.0) as usize)
+            .min(stop as usize)
+            .min(clip.frames.len().saturating_sub(1)),
+        None => looped_frame(clip, running),
     }
 }
 
@@ -1093,7 +1609,10 @@ fn cover_pixmap(img: &Pixmap, w: u32, h: u32) -> Pixmap {
         0,
         0,
         img.as_ref(),
-        &PixmapPaint::default(),
+        &PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..Default::default()
+        },
         t,
         None,
     );
@@ -1240,9 +1759,4 @@ pub fn draw_background(canvas: &mut Pixmap, background: &Pixmap) -> bool {
         None,
     );
     true
-}
-
-#[allow(dead_code)]
-fn _mat_from_transform(t: Transform) -> Mat {
-    mat_from_transform(t)
 }

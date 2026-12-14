@@ -4,6 +4,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 
 use anyhow::{Context, Result};
 use zapper_audio::AudioMixer;
@@ -72,29 +74,55 @@ fn pick_encoder() -> VideoEncoder {
     }
 }
 
+/// Deletes a working file when the export ends, however it ends.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Render and encode the whole project. `progress` receives 0.0 … 1.0.
+///
+/// Returns notes about sounds that had to be left out. `out` is only replaced
+/// once the new video is complete.
 pub fn export_project(
     project: &Project,
     renderer: &mut StageRenderer,
     out: &Path,
     options: &ExportOptions,
     progress: &mut dyn FnMut(f32),
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let duration = project.duration().max(1.0 / options.fps.max(1) as f32);
     let fps = options.fps.max(1);
-    let total_frames = ((duration * fps as f32).ceil() as u32).max(1);
+    // Tolerate rounding in the summed scene lengths, which would add a frame.
+    let total_frames = ((duration * fps as f32 - 0.01).ceil() as u32).max(1);
+    // H.264 with 4:2:0 colour needs even dimensions.
+    let width = options.width.max(2) & !1;
+    let height = options.height.max(2) & !1;
+    let mut notes = Vec::new();
 
     progress(0.0);
 
     std::fs::create_dir_all(cache_dir()).ok();
-    let wav_path = cache_dir().join("mix.wav");
+    static EXPORTS: AtomicU32 = AtomicU32::new(0);
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        EXPORTS.fetch_add(1, Ordering::Relaxed)
+    );
+    let wav = TempFile(cache_dir().join(format!("mix-{id}.wav")));
+    let wav_path = &wav.0;
     let mut have_audio = false;
+    // Mouths follow the voices even in a video without sound.
+    let mut mixer = AudioMixer::new();
+    let mixed = mixer.mix_project(project, renderer.store(), renderer.catalog());
+    renderer.set_voice_levels(std::sync::Arc::new(std::mem::take(&mut mixer.levels)));
     if options.include_audio {
-        let mut mixer = AudioMixer::new();
-        let pcm = mixer
-            .mix_project(project, renderer.store(), renderer.catalog())
-            .context("mixing project audio")?;
-        pcm.write_wav(&wav_path)?;
+        let pcm = mixed.context("mixing project audio")?;
+        notes = mixer.warnings.clone();
+        pcm.write_wav(wav_path)?;
         have_audio = !pcm.is_silent() && pcm.duration() > 0.05;
     }
     progress(0.08);
@@ -102,8 +130,10 @@ pub fn export_project(
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
     }
+    let extension = out.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let part = TempFile(out.with_extension(format!("{id}.part.{extension}")));
 
-    let size = format!("{}x{}", options.width.max(2), options.height.max(2));
+    let size = format!("{width}x{height}");
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
         .arg("-v")
@@ -119,7 +149,7 @@ pub fn export_project(
         .arg("-i")
         .arg("-");
     if have_audio {
-        cmd.arg("-i").arg(&wav_path);
+        cmd.arg("-i").arg(wav_path);
     }
     // This host's FFmpeg is often built without x264, but it ships OpenH264.
     // Pick the best available H.264 encoder; MPEG-4 Part 2 is the last resort.
@@ -133,7 +163,7 @@ pub fn export_project(
                 .arg(options.crf.min(51).to_string());
         }
         VideoEncoder::OpenH264 => {
-            let bitrate = ((options.width as u64 * options.height as u64) / 66_000)
+            let bitrate = ((width as u64 * height as u64) / 66_000)
                 .clamp(1500, 24_000);
             cmd.arg("-c:v")
                 .arg("libopenh264")
@@ -154,14 +184,16 @@ pub fn export_project(
         cmd.arg("-c:a")
             .arg("aac")
             .arg("-b:a")
-            .arg("192k")
-            .arg("-shortest");
+            .arg("192k");
     } else {
         cmd.arg("-an");
     }
     cmd.arg("-movflags")
         .arg("+faststart")
-        .arg(out);
+        // A line that runs past the last scene must not lengthen the video.
+        .arg("-t")
+        .arg(format!("{:.6}", total_frames as f64 / fps as f64))
+        .arg(&part.0);
 
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -179,21 +211,42 @@ pub fn export_project(
 
     let mut stdin = child.stdin.take().expect("ffmpeg stdin");
     let mut write_error: Option<anyhow::Error> = None;
-    for frame in 0..total_frames {
-        let t = frame as f32 / fps as f32;
-        let pixmap = renderer.render_project(
-            project,
-            t,
-            options.width.max(2),
-            options.height.max(2),
-        );
-        if let Err(e) = stdin.write_all(pixmap.data()) {
-            write_error = Some(anyhow::anyhow!("writing video frame: {e}"));
-            break;
+    // Each worker draws every n-th frame; they are collected in order.
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().saturating_sub(2))
+        .clamp(1, 8)
+        .min(total_frames as usize);
+    std::thread::scope(|scope| {
+        let queues: Vec<_> = (0..workers)
+            .map(|first| {
+                let (tx, rx) = mpsc::sync_channel(2);
+                let mut renderer = renderer.fork();
+                scope.spawn(move || {
+                    for frame in (first as u32..total_frames).step_by(workers) {
+                        // Sample just inside the frame, so a cut never lands on
+                        // the previous scene because of rounding.
+                        let t = frame as f32 / fps as f32 + 0.0005;
+                        let picture = renderer.render_project(project, t, width, height);
+                        if tx.send(picture).is_err() {
+                            return;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        for frame in 0..total_frames {
+            let Ok(picture) = queues[frame as usize % workers].recv() else {
+                write_error = Some(anyhow::anyhow!("drawing frame {frame} failed"));
+                break;
+            };
+            if let Err(e) = stdin.write_all(picture.data()) {
+                write_error = Some(anyhow::anyhow!("writing video frame: {e}"));
+                break;
+            }
+            progress(0.08 + frame as f32 / total_frames as f32 * 0.9);
         }
-        let frac = frame as f32 / total_frames as f32;
-        progress(0.08 + frac * 0.9);
-    }
+    });
     drop(stdin);
     let status = child.wait().context("waiting for ffmpeg")?;
     let stderr = stderr_reader.join().unwrap_or_default();
@@ -207,8 +260,10 @@ pub fn export_project(
     if let Some(e) = write_error {
         return Err(e);
     }
+    std::fs::rename(&part.0, out)
+        .with_context(|| format!("saving {}", out.display()))?;
     progress(1.0);
-    Ok(())
+    Ok(notes)
 }
 
 /// Render one still frame (used by the asset previewer / thumbnailer).

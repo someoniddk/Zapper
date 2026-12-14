@@ -58,6 +58,20 @@ pub struct Clip {
     /// `stop`; looping actions (walk, excited) do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_frame: Option<u32>,
+    /// Alternate artwork for a character facing the other way.
+    ///
+    /// Characters whose design is not symmetrical (Ben 10's watch, Star Trek
+    /// badges) ship a second drawing, `theCharFlip`. Exactly one of the two is
+    /// ever visible, so it is kept out of `frames`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flipped: Option<Box<FlippedArt>>,
+}
+
+/// See [`Clip::flipped`].
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct FlippedArt {
+    pub frames: Vec<ClipFrame>,
+    pub nodes: Vec<BTreeMap<String, ClipNode>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -93,6 +107,22 @@ impl Clip {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ClipFrame {
     pub ops: Vec<DrawOp>,
+    /// For eyes, eyebrows and glasses: which entries each piece directly
+    /// inside the symbol drew, and how it was placed. A character design
+    /// resizes and turns these pieces. For art that is drawn as a whole: the
+    /// separate drawings on its main timeline, which can be moved in backdrops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<Piece>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Piece {
+    pub start: usize,
+    pub end: usize,
+    pub matrix: Mat,
+    /// Its place in the pile, the same in every frame.
+    #[serde(default)]
+    pub depth: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +157,23 @@ impl Mat {
             self.a * x + self.c * y + self.tx,
             self.b * x + self.d * y + self.ty,
         )
+    }
+
+    /// The matrix that undoes this one, or `None` if it flattens everything.
+    pub fn inverse(&self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if det.abs() < 1e-9 {
+            return None;
+        }
+        let (a, b, c, d) = (self.d / det, -self.b / det, -self.c / det, self.a / det);
+        Some(Self {
+            a,
+            b,
+            c,
+            d,
+            tx: -(a * self.tx + c * self.ty),
+            ty: -(b * self.tx + d * self.ty),
+        })
     }
 
     /// Uniform scale factor implied by the matrix (sqrt of |det|).
@@ -166,6 +213,8 @@ pub enum Fill {
         image_id: u16,
         /// Bitmap space → shape-local space (see module docs).
         matrix: Mat,
+        /// Tile the picture instead of stretching its edge pixels outwards.
+        repeat: bool,
     },
 }
 
@@ -191,7 +240,10 @@ pub struct Stroke {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DrawOp {
     /// Path in the defining shape's local space (px, y-down).
-    pub path: Vec<PathSeg>,
+    ///
+    /// Shared: the same artwork is placed on many frames, so frames only copy
+    /// a pointer rather than every point.
+    pub path: Arc<Vec<PathSeg>>,
     /// Full placement transform, shape-local → stage space.
     pub matrix: Mat,
     pub fill: Option<Fill>,
@@ -200,18 +252,146 @@ pub struct DrawOp {
     pub role: Option<String>,
     /// Cumulative alpha multiplier from enclosing placements.
     pub alpha: f32,
+    /// Part of a ready-made character's built-in head, which a separate facial
+    /// expression clip replaces.
+    #[serde(default)]
+    pub default_head: bool,
+    /// What this entry does. Most draw their path; the others group the
+    /// entries between them.
+    #[serde(default)]
+    pub mark: Mark,
+}
+
+/// The job of one [`DrawOp`]. Groups are always balanced within a list:
+///
+/// * `MaskBegin` _shapes_ `MaskApply` _art_ `MaskEnd`: the art only shows
+///   inside the shapes, which are not drawn themselves.
+/// * `LayerBegin` _art_ `LayerEnd`: the art is drawn on its own first, then
+///   given the layer's effects.
+/// * `FillsBegin` _fills_ `FillsEnd`: areas that share edges, like pieces of a
+///   jigsaw. Nothing behind them may shine through where they meet.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub enum Mark {
+    #[default]
+    Draw,
+    MaskBegin,
+    MaskApply,
+    MaskEnd,
+    LayerBegin(Arc<LayerStyle>),
+    LayerEnd,
+    FillsBegin,
+    FillsEnd,
+    /// Only in character rigs: a place for art from another file.
+    Slot(Arc<Slot>),
+}
+
+/// The role of flat colours that stand for a character's own colours, such as
+/// the skin and the parts of a shirt. Every other colour is kept.
+pub const KEYED: &str = "keyed";
+
+/// A place in a character's action that one of their body parts fills.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Slot {
+    /// `theUpper`, `theLower` and `theHead`, or the kind of part that fills it
+    /// in the newer themes: `GoUpper`, `GoHands` and so on.
+    pub kind: String,
+    /// Name of the drawing within that part, such as `hand_04`.
+    pub drawing: String,
+    /// For the head: its own placement, which the design replaces.
+    pub own: Mat,
+}
+
+/// Effects given to a group of art as a whole.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct LayerStyle {
+    pub filters: Vec<LayerFilter>,
+    pub blend: LayerBlend,
+}
+
+/// Sizes are in pixels at the art's own scale.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum LayerFilter {
+    Blur {
+        x: f32,
+        y: f32,
+        passes: u8,
+    },
+    /// Glows and drop shadows. The bold outline around the Cartoon Classics
+    /// characters is a small, strong black glow.
+    Glow {
+        color: [u8; 4],
+        x: f32,
+        y: f32,
+        passes: u8,
+        strength: f32,
+        offset: (f32, f32),
+        inner: bool,
+        knockout: bool,
+        hide_art: bool,
+    },
+    /// Rows of five for red, green, blue and alpha, as in Flash.
+    Colors(Vec<f32>),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub enum LayerBlend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Lighten,
+    Darken,
+    Difference,
+    Add,
+    Overlay,
+    HardLight,
 }
 
 impl DrawOp {
     pub fn is_empty(&self) -> bool {
-        self.path.len() < 2
+        self.mark == Mark::Draw && self.path.len() < 2
     }
+
+    fn marker(mark: Mark) -> Self {
+        Self {
+            path: Arc::default(),
+            matrix: Mat::IDENTITY,
+            fill: None,
+            stroke: None,
+            role: None,
+            alpha: 1.0,
+            default_head: false,
+            mark,
+        }
+    }
+}
+
+/// The entry that closes the group opened at `start`, and for masks the entry
+/// where the masked art begins.
+pub fn group_end(ops: &[DrawOp], start: usize) -> (usize, usize) {
+    let mut depth = 0;
+    let mut apply = start;
+    for (i, op) in ops.iter().enumerate().skip(start) {
+        match op.mark {
+            Mark::MaskBegin | Mark::LayerBegin(_) | Mark::FillsBegin => depth += 1,
+            Mark::MaskApply if depth == 1 => apply = i,
+            Mark::MaskEnd | Mark::LayerEnd | Mark::FillsEnd => {
+                depth -= 1;
+                if depth == 0 {
+                    return (apply, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    (apply, ops.len())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BitmapImage {
     pub width: u32,
     pub height: u32,
+    /// Premultiplied RGBA, the form both SWF files and the renderer use.
     pub rgba: Vec<u8>,
 }
 
@@ -248,22 +428,6 @@ impl Cx {
 
     fn is_identity(&self) -> bool {
         self.mul == [1.0; 3] && self.add == [0.0; 3]
-    }
-
-    /// Compose `self ∘ inner`: apply `inner` first, then `self`.
-    fn compose(self, inner: Cx) -> Cx {
-        Cx {
-            mul: [
-                self.mul[0] * inner.mul[0],
-                self.mul[1] * inner.mul[1],
-                self.mul[2] * inner.mul[2],
-            ],
-            add: [
-                self.mul[0] * inner.add[0] + self.add[0],
-                self.mul[1] * inner.add[1] + self.add[1],
-                self.mul[2] * inner.add[2] + self.add[2],
-            ],
-        }
     }
 
     fn apply(&self, c: [u8; 4]) -> [u8; 4] {
@@ -536,6 +700,10 @@ impl ShapeConverter {
         alpha: f32,
         out: &mut Vec<DrawOp>,
     ) {
+        let touching = self.fills.iter().filter(|f| !f.is_empty()).count() > 1;
+        if touching {
+            out.push(DrawOp::marker(Mark::FillsBegin));
+        }
         // Fill styles are painted in style order, then stroke styles on top.
         for i in 0..self.fills.len() {
             if self.fills[i].is_empty() {
@@ -545,6 +713,9 @@ impl ShapeConverter {
             self.fills[i].runs.clear();
             let (fill, _) = style_fill(styles, StyleTarget::Fill1(i as u32 + 1));
             push_draw_op(out, path, fill, None, matrix, cx, role, alpha);
+        }
+        if touching {
+            out.push(DrawOp::marker(Mark::FillsEnd));
         }
         for i in 0..self.strokes.len() {
             if self.strokes[i].is_empty() {
@@ -575,7 +746,9 @@ fn push_draw_op(
     apply_cx_to_fill(&mut fill, cx);
     apply_cx_to_stroke(&mut stroke, cx);
     out.push(DrawOp {
-        path,
+        path: Arc::new(path),
+        default_head: false,
+        mark: Mark::Draw,
         matrix,
         fill,
         stroke,
@@ -633,10 +806,16 @@ fn style_fill(styles: &swf::ShapeStyles, target: StyleTarget) -> (Option<Fill>, 
                 gf.focal = focal_point.to_f32();
                 (Some(Fill::Gradient(gf)), None)
             }
-            Some(FillStyle::Bitmap { id, matrix, .. }) => (
+            Some(FillStyle::Bitmap {
+                id,
+                matrix,
+                is_repeating,
+                ..
+            }) => (
                 Some(Fill::Bitmap {
                     image_id: *id,
                     matrix: swf_matrix(*matrix),
+                    repeat: *is_repeating,
                 }),
                 None,
             ),
@@ -778,11 +957,43 @@ fn shape_records_to_ops(
     out
 }
 
+/// Lettering drawn into the art, such as the sign over a cafeteria.
+fn text_ops(text: &swf::Text, fonts: &HashMap<u16, Font>) -> Vec<DrawOp> {
+    let base = swf_matrix(text.matrix);
+    let mut out = Vec::new();
+    let (mut font, mut color) = (None, [0, 0, 0, 255]);
+    let (mut x, mut y, mut height) = (0.0, 0.0, 12.0);
+    for record in &text.records {
+        font = record.font_id.and_then(|id| fonts.get(&id)).or(font);
+        color = record.color.map(color_of).unwrap_or(color);
+        x = record.x_offset.map_or(x, |v| v.to_pixels() as f32);
+        y = record.y_offset.map_or(y, |v| v.to_pixels() as f32);
+        height = record.height.map_or(height, |v| v.to_pixels() as f32);
+        let Some(font) = font else { continue };
+        let [r, g, b, a] = color;
+        let styles = swf::ShapeStyles {
+            fill_styles: vec![FillStyle::Color(swf::Color { r, g, b, a })],
+            line_styles: Vec::new(),
+        };
+        let size = height / font.em;
+        for glyph in &record.glyphs {
+            if let Some(letter) = font.glyphs.get(glyph.index as usize) {
+                let place = Mat { a: size, d: size, tx: x, ty: y, ..Mat::IDENTITY };
+                let m = base * place;
+                out.extend(shape_records_to_ops(letter, &styles, m, &Cx::IDENTITY, None, 1.0));
+            }
+            x += glyph.advance as f32 / TWIPS_PER_PX;
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Timeline
 // ---------------------------------------------------------------------------
 
 enum Symbol {
+    Text(swf::Text),
     Shape(swf::Shape),
     Morph(swf::DefineMorphShape),
     Sprite {
@@ -791,8 +1002,16 @@ enum Symbol {
     },
 }
 
+/// Letter shapes of an embedded font.
+struct Font {
+    glyphs: Vec<Vec<ShapeRecord>>,
+    /// Size of the square the letters were drawn in, in px.
+    em: f32,
+}
+
 #[derive(Clone)]
 struct Placement {
+    depth: u16,
     character_id: u16,
     matrix: Mat,
     alpha: f32,
@@ -800,16 +1019,116 @@ struct Placement {
     ratio: u16,
     name: Option<String>,
     /// Set when this placement masks the sibling depths up to this depth.
-    /// Flash never draws a mask object itself, and neither do we; the masked
-    /// art simply renders unclipped.
+    /// A mask is never drawn itself.
     clip_depth: Option<u16>,
+    visible: bool,
+    /// Filters or blending for everything inside this placement.
+    style: Option<Arc<LayerStyle>>,
+}
+
+impl Placement {
+    fn update_style(&mut self, p: &swf::PlaceObject<'_>) {
+        if let Some(visible) = p.is_visible {
+            self.visible = visible;
+        }
+        if p.filters.is_none() && p.blend_mode.is_none() {
+            return;
+        }
+        let mut style = self.style.as_deref().cloned().unwrap_or_default();
+        if let Some(filters) = &p.filters {
+            style.filters = filters.iter().filter_map(layer_filter).collect();
+        }
+        if let Some(blend) = p.blend_mode {
+            style.blend = layer_blend(blend);
+        }
+        self.style = (style != LayerStyle::default()).then(|| Arc::new(style));
+    }
+}
+
+fn layer_filter(f: &swf::Filter) -> Option<LayerFilter> {
+    Some(match f {
+        swf::Filter::BlurFilter(b) => LayerFilter::Blur {
+            x: b.blur_x.to_f32(),
+            y: b.blur_y.to_f32(),
+            passes: b.num_passes(),
+        },
+        swf::Filter::GlowFilter(g) => LayerFilter::Glow {
+            color: color_of(g.color),
+            x: g.blur_x.to_f32(),
+            y: g.blur_y.to_f32(),
+            passes: g.num_passes(),
+            strength: g.strength.to_f32(),
+            offset: (0.0, 0.0),
+            inner: g.is_inner(),
+            knockout: g.is_knockout(),
+            hide_art: !g.composite_source(),
+        },
+        swf::Filter::DropShadowFilter(d) => {
+            let (sin, cos) = d.angle.to_f32().sin_cos();
+            let far = d.distance.to_f32();
+            LayerFilter::Glow {
+                color: color_of(d.color),
+                x: d.blur_x.to_f32(),
+                y: d.blur_y.to_f32(),
+                passes: d.num_passes(),
+                strength: d.strength.to_f32(),
+                offset: (cos * far, sin * far),
+                inner: d.is_inner(),
+                knockout: d.is_knockout(),
+                hide_art: d.hide_object(),
+            }
+        }
+        swf::Filter::ColorMatrixFilter(c) if !c.impotent() => {
+            LayerFilter::Colors(c.matrix.to_vec())
+        }
+        _ => return None,
+    })
+}
+
+fn layer_blend(mode: swf::BlendMode) -> LayerBlend {
+    use swf::BlendMode as B;
+    match mode {
+        B::Multiply => LayerBlend::Multiply,
+        B::Screen => LayerBlend::Screen,
+        B::Lighten => LayerBlend::Lighten,
+        B::Darken => LayerBlend::Darken,
+        B::Difference => LayerBlend::Difference,
+        B::Add => LayerBlend::Add,
+        B::Overlay => LayerBlend::Overlay,
+        B::HardLight => LayerBlend::HardLight,
+        _ => LayerBlend::Normal,
+    }
 }
 
 struct Importer {
+    /// Read an action of a character, keeping places for body parts.
+    rig: bool,
+    /// Symbols that stand for a body part, with the kind of part.
+    slots: HashMap<u16, (String, String)>,
     symbols: HashMap<u16, Symbol>,
+    fonts: HashMap<u16, Font>,
     ops_cache: HashMap<(u16, u32), Arc<Vec<DrawOp>>>,
     node_cache: HashMap<(u16, u32), Arc<BTreeMap<String, ClipNode>>>,
     placements_cache: HashMap<(u16, u32), Arc<Vec<Placement>>>,
+    shape_cache: HashMap<u16, Arc<Vec<DrawOp>>>,
+    cycle_cache: HashMap<u16, u32>,
+}
+
+/// Longest combined loop worth flattening. Beyond this, sprites with unrelated
+/// lengths are cut to the longest single one.
+const MAX_CYCLE: u32 = 480;
+
+fn combined_cycle(a: u32, b: u32) -> u32 {
+    let (mut x, mut y) = (a.max(1), b.max(1));
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    let lcm = (a.max(1) as u64 / x as u64) * b.max(1) as u64;
+    if lcm <= MAX_CYCLE as u64 {
+        lcm as u32
+    } else {
+        a.max(b)
+    }
 }
 
 /// True for display-list names that identify skeleton / articulation nodes.
@@ -820,21 +1139,7 @@ fn node_worthy(name: &str) -> bool {
         && name != "shaderObj"
 }
 
-/// True for placements whose art is only meaningful to Flash's rendering
-/// model and must not be drawn directly.
-///
-/// `shaderObj` is a full-body silhouette the original runtime recoloured with
-/// a `ColorMap` pixel shader. Zapper applies the same recolouring semantically
-/// (see [`Palette`](crate::draw::Palette) in the renderer), so the black mask
-/// itself stays invisible.
-fn is_rendering_helper(_p: &Placement) -> bool {
-    false
-}
-
 fn role_of(p: &Placement) -> Option<String> {
-    if p.name.as_deref() == Some("shaderObj") {
-        return Some("shaderObj".to_string());
-    }
     p.name
         .as_deref()
         .and_then(|n| n.strip_prefix("theColor_"))
@@ -879,6 +1184,7 @@ fn run_timeline(tags: &[Tag<'static>], frame: u32) -> Vec<Placement> {
                     swf::PlaceObjectAction::Place(id) | swf::PlaceObjectAction::Replace(id) => {
                         let replace = matches!(p.action, swf::PlaceObjectAction::Replace(_));
                         let entry = placements.entry(depth).or_insert(Placement {
+                            depth,
                             character_id: *id,
                             matrix: Mat::IDENTITY,
                             alpha: 1.0,
@@ -886,7 +1192,14 @@ fn run_timeline(tags: &[Tag<'static>], frame: u32) -> Vec<Placement> {
                             ratio: 0,
                             name: None,
                             clip_depth: None,
+                            visible: true,
+                            style: None,
                         });
+                        if !replace {
+                            entry.style = None;
+                            entry.visible = true;
+                        }
+                        entry.update_style(p);
                         entry.character_id = *id;
                         if let Some(m) = p.matrix {
                             entry.matrix = swf_matrix(m);
@@ -908,7 +1221,9 @@ fn run_timeline(tags: &[Tag<'static>], frame: u32) -> Vec<Placement> {
                         if let Some(n) = p.name {
                             entry.name = Some(n.to_string_lossy(swf::SwfStr::encoding_for_version(6)));
                         }
-                        entry.clip_depth = p.clip_depth;
+                        if !replace || p.clip_depth.is_some() {
+                            entry.clip_depth = p.clip_depth;
+                        }
                     }
                     swf::PlaceObjectAction::Modify => {
                         if let Some(entry) = placements.get_mut(&depth) {
@@ -929,6 +1244,7 @@ fn run_timeline(tags: &[Tag<'static>], frame: u32) -> Vec<Placement> {
                             if p.clip_depth.is_some() {
                                 entry.clip_depth = p.clip_depth;
                             }
+                            entry.update_style(p);
                         }
                     }
                     swf::PlaceObjectAction::None => {}
@@ -940,7 +1256,7 @@ fn run_timeline(tags: &[Tag<'static>], frame: u32) -> Vec<Placement> {
             _ => {}
         }
     }
-    placements.into_values().collect()
+    placements.into_values().filter(|p| p.visible).collect()
 }
 
 /// Recursively register every DefineShape / DefineMorphShape / DefineSprite in
@@ -949,6 +1265,7 @@ fn run_timeline(tags: &[Tag<'static>], frame: u32) -> Vec<Placement> {
 fn register_definitions(
     tags: Vec<Tag<'static>>,
     symbols: &mut HashMap<u16, Symbol>,
+    fonts: &mut HashMap<u16, Font>,
 ) -> Vec<Tag<'static>> {
     let mut timeline = Vec::with_capacity(tags.len());
     for tag in tags {
@@ -967,7 +1284,7 @@ fn register_definitions(
                     num_frames,
                     tags,
                 } = sp;
-                let timeline_tags = register_definitions(tags, symbols);
+                let timeline_tags = register_definitions(tags, symbols, fonts);
                 symbols.insert(
                     id,
                     Symbol::Sprite {
@@ -975,6 +1292,18 @@ fn register_definitions(
                         num_frames: num_frames.max(1) as u32,
                     },
                 );
+            }
+            Tag::DefineText(t) | Tag::DefineText2(t) => {
+                symbols.insert(t.id, Symbol::Text(*t));
+            }
+            Tag::DefineFont(f) => {
+                fonts.insert(f.id, Font { glyphs: f.glyphs, em: 1024.0 / TWIPS_PER_PX });
+            }
+            Tag::DefineFont2(f) => {
+                // Version 3 fonts are drawn twenty times finer.
+                let em = if f.version >= 3 { 1024.0 } else { 1024.0 / TWIPS_PER_PX };
+                let glyphs = f.glyphs.into_iter().map(|g| g.shape_records).collect();
+                fonts.insert(f.id, Font { glyphs, em });
             }
             other => timeline.push(other),
         }
@@ -994,6 +1323,46 @@ impl Importer {
         matches!(self.symbols.get(&id), Some(Symbol::Sprite { .. }))
     }
 
+    /// Frames until a sprite *and everything animating inside it* repeats.
+    fn cycle(&mut self, id: u16) -> u32 {
+        if let Some(c) = self.cycle_cache.get(&id) {
+            return *c;
+        }
+        let (children, own) = match self.symbols.get(&id) {
+            Some(Symbol::Sprite { tags, num_frames }) => (placed_ids(tags), *num_frames),
+            _ => return 1,
+        };
+        // Guards against self-referencing sprites.
+        self.cycle_cache.insert(id, own);
+        let cycle = children
+            .into_iter()
+            .fold(own, |acc, child| combined_cycle(acc, self.cycle(child)));
+        self.cycle_cache.insert(id, cycle);
+        cycle
+    }
+
+    /// A shape's drawing in its own space, parsed once.
+    fn shape_ops(&mut self, id: u16) -> Arc<Vec<DrawOp>> {
+        if let Some(ops) = self.shape_cache.get(&id) {
+            return ops.clone();
+        }
+        let ops = match self.symbols.get(&id) {
+            Some(Symbol::Shape(shape)) => shape_records_to_ops(
+                &shape.shape,
+                &shape.styles,
+                Mat::IDENTITY,
+                &Cx::IDENTITY,
+                None,
+                1.0,
+            ),
+            Some(Symbol::Text(text)) => text_ops(text, &self.fonts),
+            _ => Vec::new(),
+        };
+        let ops = Arc::new(ops);
+        self.shape_cache.insert(id, ops.clone());
+        ops
+    }
+
     fn placements(&mut self, id: u16, frame: u32) -> Arc<Vec<Placement>> {
         let nf = self.sprite_frames(id).unwrap_or(1).max(1);
         let local = if nf > 1 { frame % nf } else { 0 };
@@ -1005,25 +1374,15 @@ impl Importer {
             Some(Symbol::Sprite { tags, .. }) => tags,
             _ => &[],
         };
-        let placements = run_timeline(tags, local);
-        // Mask objects (`PlaceObject*` with a clip depth) define a clipping
-        // region for their siblings and are never visible themselves. Drawing
-        // them exposes the wireframe guide shapes GoAnimate authored for the
-        // runtime's masking, so drop them from the flattened display list.
-        let placements: Vec<Placement> = placements
-            .into_iter()
-            .filter(|p| p.clip_depth.is_none())
-            .collect();
-        let arc = Arc::new(placements);
+        let arc = Arc::new(run_timeline(tags, local));
         self.placements_cache.insert(key, arc.clone());
         arc
     }
 
     /// Flat draw list of a sprite at `frame`, in the sprite's local space.
     fn sprite_frame(&mut self, id: u16, frame: u32) -> Arc<Vec<DrawOp>> {
-        let nf = self.sprite_frames(id).unwrap_or(1).max(1);
-        let local = if nf > 1 { frame % nf } else { 0 };
-        let key = (id, local);
+        let frame = frame % self.cycle(id).max(1);
+        let key = (id, frame);
         if let Some(ops) = self.ops_cache.get(&key) {
             return ops.clone();
         }
@@ -1031,15 +1390,62 @@ impl Importer {
         // blow the stack; a recursive hit just renders nothing.
         self.ops_cache.insert(key, Arc::new(Vec::new()));
         let placements = self.placements(id, frame);
-        let mut sorted_placements = placements.to_vec();
-        sorted_placements.sort_by_key(|p| p.name.as_deref() != Some("shaderObj"));
         let mut ops = Vec::new();
-        for p in &sorted_placements {
-            self.compose_placement(p, frame, Mat::IDENTITY, Cx::IDENTITY, 1.0, None, &mut ops);
-        }
+        self.compose_all(&placements, frame, &mut ops, None);
         let arc = Arc::new(ops);
         self.ops_cache.insert(key, arc.clone());
         arc
+    }
+
+    /// Draw everything on one timeline frame, honouring masks.
+    fn compose_all(
+        &mut self,
+        placements: &[Placement],
+        frame: u32,
+        out: &mut Vec<DrawOp>,
+        mut pieces: Option<&mut Vec<Piece>>,
+    ) {
+        let first = out.len();
+        let sorted = placements.iter().filter(|p| p.clip_depth.is_none());
+        let masks: Vec<&Placement> =
+            placements.iter().filter(|p| p.clip_depth.is_some()).collect();
+        let mut open: Vec<u16> = Vec::new();
+        for p in sorted {
+            let covers = |m: &&&Placement| {
+                m.depth < p.depth && m.clip_depth.is_some_and(|last| p.depth <= last)
+            };
+            let wanted: Vec<&&Placement> = masks.iter().filter(covers).collect();
+            // Close masks that end before this object, and any opened since.
+            let keep = open
+                .iter()
+                .zip(&wanted)
+                .take_while(|(a, b)| **a == b.depth)
+                .count();
+            while open.len() > keep {
+                open.pop();
+                out.push(DrawOp::marker(Mark::MaskEnd));
+            }
+            for mask in &wanted[keep..] {
+                out.push(DrawOp::marker(Mark::MaskBegin));
+                self.compose_placement(mask, frame, None, out);
+                out.push(DrawOp::marker(Mark::MaskApply));
+                open.push(mask.depth);
+            }
+            if p.name.as_deref() == Some("shaderObj") {
+                // Never seen itself. It marks art below it whose flat colours
+                // the original swapped for the character's own.
+                for op in &mut out[first..] {
+                    op.role.get_or_insert_with(|| KEYED.to_string());
+                }
+                continue;
+            }
+            let start = out.len();
+            self.compose_placement(p, frame, None, out);
+            if let Some(pieces) = pieces.as_deref_mut() {
+                pieces.push(Piece { start, end: out.len(), matrix: p.matrix, depth: p.depth });
+            }
+        }
+        out.extend(open.iter().map(|_| DrawOp::marker(Mark::MaskEnd)));
     }
 
     /// Collect named node transforms for a sprite frame, composed with `ts`.
@@ -1054,94 +1460,90 @@ impl Importer {
         if depth_left == 0 {
             return;
         }
-        let nf = self.sprite_frames(id).unwrap_or(1).max(1);
-        let local = if nf > 1 { frame % nf } else { 0 };
-        let key = (id, local);
-        if let Some(nodes) = self.node_cache.get(&key) {
-            for (name, node) in nodes.iter() {
-                out.entry(name.clone()).or_insert(ClipNode {
-                    matrix: ts * node.matrix,
-                    character_id: node.character_id,
-                });
+        let frame = frame % self.cycle(id).max(1);
+        let key = (id, frame);
+        let nodes = match self.node_cache.get(&key) {
+            Some(nodes) => nodes.clone(),
+            None => {
+                self.node_cache.insert(key, Arc::new(BTreeMap::new()));
+                let placements = self.placements(id, frame);
+                // Nodes are cached in sprite-local space; callers compose.
+                let mut local = BTreeMap::new();
+                for p in placements.iter() {
+                    if self.is_sprite(p.character_id) {
+                        self.collect_nodes(
+                            p.character_id,
+                            frame,
+                            p.matrix,
+                            depth_left - 1,
+                            &mut local,
+                        );
+                    }
+                }
+                for p in placements.iter() {
+                    if let Some(name) = p.name.as_ref().filter(|n| node_worthy(n)) {
+                        local.entry(name.clone()).or_insert(ClipNode {
+                            matrix: p.matrix,
+                            character_id: p.character_id,
+                        });
+                    }
+                }
+                let nodes = Arc::new(local);
+                self.node_cache.insert(key, nodes.clone());
+                nodes
             }
-            return;
-        }
-        self.node_cache.insert(key, Arc::new(BTreeMap::new()));
-        let placements = self.placements(id, frame);
-        let mut own = BTreeMap::new();
-        let mut descend: Vec<(u16, Mat)> = Vec::new();
-        for p in placements.iter() {
-            if is_rendering_helper(p) {
-                continue;
-            }
-            let ts2 = ts * p.matrix;
-            if let Some(name) = p.name.as_ref().filter(|n| node_worthy(n)) {
-                own.insert(
-                    name.clone(),
-                    ClipNode {
-                        // Cache nodes in sprite-local space; callers compose.
-                        matrix: p.matrix,
-                        character_id: p.character_id,
-                    },
-                );
-            }
-            if self.is_sprite(p.character_id) {
-                descend.push((p.character_id, ts2));
-            }
-        }
-        for (cid, ts2) in descend {
-            self.collect_nodes(cid, frame, ts2, depth_left - 1, out);
-        }
-        // Merge this sprite's own nodes into the caller's map.
-        for (name, node) in own.iter() {
+        };
+        for (name, node) in nodes.iter() {
             out.entry(name.clone()).or_insert(ClipNode {
                 matrix: ts * node.matrix,
                 character_id: node.character_id,
             });
         }
-        self.node_cache.insert(key, Arc::new(own));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compose_placement(
         &mut self,
         p: &Placement,
         frame: u32,
-        parent_ts: Mat,
-        parent_cx: Cx,
-        parent_alpha: f32,
         parent_role: Option<&str>,
         out: &mut Vec<DrawOp>,
     ) {
-        let ts = parent_ts * p.matrix;
-        let alpha = parent_alpha * p.alpha;
-        let cx = parent_cx.compose(p.cx);
-        let is_shader_obj = p.name.as_deref() == Some("shaderObj") || parent_role == Some("shaderObj");
-        // The GoAnimate runtime ran this underlay through a pixel shader that
-        // remapped its authored placeholder colours to the character's chosen
-        // colours. Resolving the placeholders is equivalent and keeps the
-        // skin/sock/shoe regions the artist authored here.
+        let (ts, alpha, cx) = (p.matrix, p.alpha, p.cx);
         let role = role_of(p).or_else(|| parent_role.map(|s| s.to_string()));
         let role = role.as_deref();
 
-        match self.symbols.get(&p.character_id) {
-            Some(Symbol::Shape(shape)) => {
-                let mut ops = shape_records_to_ops(
-                    &shape.shape,
-                    &shape.styles,
-                    ts,
-                    &cx,
-                    role,
-                    alpha,
-                );
-                if is_shader_obj {
-                    for op in &mut ops {
-                        op.stroke = None;
-                    }
-                    ops.retain(|op| op.fill.is_some());
-                }
-                out.extend(ops);
+        let first_new = out.len();
+        if let Some(style) = &p.style {
+            out.push(DrawOp::marker(Mark::LayerBegin(style.clone())));
+        }
+        if let Some(slot) = self.slot_of(p) {
+            out.push(DrawOp {
+                matrix: ts,
+                alpha,
+                ..DrawOp::marker(Mark::Slot(Arc::new(slot)))
+            });
+            if p.style.is_some() {
+                out.push(DrawOp::marker(Mark::LayerEnd));
             }
+            return;
+        }
+        let still = matches!(
+            self.symbols.get(&p.character_id),
+            Some(Symbol::Shape(_) | Symbol::Text(_))
+        );
+        if still {
+            for mut op in self.shape_ops(p.character_id).iter().cloned() {
+                op.matrix = ts * op.matrix;
+                op.alpha = alpha;
+                op.role = role.map(str::to_string);
+                apply_cx_to_draw_op(&mut op, &cx);
+                out.push(op);
+            }
+        }
+
+        match self.symbols.get(&p.character_id) {
+            // Drawn above, from the shape cache.
+            Some(Symbol::Shape(_) | Symbol::Text(_)) => {}
             Some(Symbol::Morph(morph)) => {
                 let t = ratio_norm(p.ratio);
                 let start_styles = swf::ShapeStyles {
@@ -1166,38 +1568,10 @@ impl Importer {
                     for (s, e) in start_ops.iter_mut().zip(end_ops.iter()) {
                         interpolate_ops(s, e, t);
                     }
-                    if is_shader_obj {
-                        for op in &mut start_ops {
-                            op.stroke = None;
-                            if op.fill.is_some() {
-                                op.role = Some("shaderObj".to_string());
-                            }
-                        }
-                        start_ops.retain(|op| op.fill.is_some());
-                    }
                     out.extend(start_ops);
                 } else if t < 0.5 {
-                    if is_shader_obj {
-                        for op in &mut start_ops {
-                            op.stroke = None;
-                            if op.fill.is_some() {
-                                op.role = Some("shaderObj".to_string());
-                            }
-                        }
-                        start_ops.retain(|op| op.fill.is_some());
-                    }
                     out.extend(start_ops);
                 } else {
-                    let mut end_ops = end_ops;
-                    if is_shader_obj {
-                        for op in &mut end_ops {
-                            op.stroke = None;
-                            if op.fill.is_some() {
-                                op.role = Some("shaderObj".to_string());
-                            }
-                        }
-                        end_ops.retain(|op| op.fill.is_some());
-                    }
                     out.extend(end_ops);
                 }
             }
@@ -1209,15 +1583,10 @@ impl Importer {
                     if op.role.is_none() {
                         op.role = role.map(|s| s.to_string());
                     }
-                    if is_shader_obj {
-                        op.stroke = None;
-                        if op.fill.is_some() {
-                            op.role = Some("shaderObj".to_string());
-                        }
-                    }
                     op.alpha *= alpha;
                     apply_cx_to_draw_op(&mut op, &cx);
-                    if !op.is_empty() && (!is_shader_obj || op.fill.is_some()) {
+                    let grouping = op.mark != Mark::Draw;
+                    if grouping || !op.is_empty() {
                         out.push(op);
                     }
                 }
@@ -1225,12 +1594,165 @@ impl Importer {
             None => {}
             Some(Symbol::Sprite { .. }) => {}
         }
+        if p.style.is_some() {
+            out.push(DrawOp::marker(Mark::LayerEnd));
+        }
+        if p.name.as_deref() == Some("defaultHead") {
+            for op in &mut out[first_new..] {
+                op.default_head = true;
+            }
+        }
     }
+
+    /// The body part that belongs in this place, if it is one.
+    fn slot_of(&self, p: &Placement) -> Option<Slot> {
+        if !self.rig {
+            return None;
+        }
+        match p.name.as_deref() {
+            Some(name @ ("theUpper" | "theLower")) => {
+                return Some(Slot { kind: name.into(), ..Default::default() });
+            }
+            Some("defaultHead") => {
+                return Some(Slot { kind: "theHead".into(), own: p.matrix, ..Default::default() });
+            }
+            _ => {}
+        }
+        let (kind, drawing) = self.slots.get(&p.character_id)?.clone();
+        Some(Slot { kind, drawing, own: Mat::IDENTITY })
+    }
+
+    /// One frame of an exported symbol, remembering its direct pieces.
+    fn symbol_frame(&mut self, id: u16, frame: u32) -> ClipFrame {
+        let placements = self.placements(id, frame);
+        let (mut ops, mut pieces) = (Vec::new(), Vec::new());
+        self.compose_all(&placements, frame, &mut ops, Some(&mut pieces));
+        ClipFrame { ops, pieces }
+    }
+
+    /// The drawings that can be moved on their own. Art behind one mask stays
+    /// together. A picture that is one big clip is looked into.
+    fn separate_pieces(
+        &mut self,
+        placements: &[Placement],
+        frame: u32,
+        ops: &[DrawOp],
+        pieces: Vec<Piece>,
+    ) -> Vec<Piece> {
+        let mut pieces = pieces;
+        if let ([piece], [placed]) = (pieces.as_slice(), placements) {
+            if self.is_sprite(placed.character_id) {
+                let (outer, matrix) = (piece.clone(), placed.matrix);
+                let inner = self.symbol_frame(placed.character_id, frame);
+                // A clip with effects of its own is wrapped in a layer.
+                let spare = (outer.end - outer.start).saturating_sub(inner.ops.len());
+                if inner.pieces.len() > 1 && spare % 2 == 0 {
+                    let first = outer.start + spare / 2;
+                    pieces = inner.pieces;
+                    for p in &mut pieces {
+                        (p.start, p.end) = (p.start + first, p.end + first);
+                        p.matrix = matrix * p.matrix;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+        let mut groups = Vec::new();
+        let (mut open, mut begun) = (0, 0);
+        for (i, op) in ops.iter().enumerate() {
+            match op.mark {
+                Mark::MaskBegin => {
+                    if open == 0 {
+                        begun = i;
+                    }
+                    open += 1;
+                }
+                Mark::MaskEnd => {
+                    open -= 1;
+                    if open == 0 {
+                        groups.push((begun, i + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for mut p in pieces {
+            if let Some(&(start, end)) = groups.iter().find(|g| g.0 < p.start && p.end < g.1) {
+                if out.last().is_some_and(|last| last.start == start) {
+                    continue;
+                }
+                (p.start, p.end) = (start, end);
+            }
+            if p.end > p.start {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Flatten the main timeline, leaving out the root object named `skip`.
+    fn flatten_root(
+        &mut self,
+        root_tags: &[Tag<'static>],
+        total_frames: u32,
+        skip: &str,
+        keep_pieces: bool,
+    ) -> (Vec<ClipFrame>, Vec<BTreeMap<String, ClipNode>>) {
+        let own_frames = root_tags
+            .iter()
+            .filter(|t| matches!(t, Tag::ShowFrame))
+            .count()
+            .max(1) as u32;
+        let mut frames = Vec::with_capacity(total_frames as usize);
+        let mut nodes = Vec::with_capacity(total_frames as usize);
+        for f in 0..total_frames {
+            let mut placements = run_timeline(root_tags, f % own_frames);
+            placements.retain(|p| p.name.as_deref() != Some(skip));
+            let (mut ops, mut pieces) = (Vec::new(), Vec::new());
+            self.compose_all(&placements, f, &mut ops, keep_pieces.then_some(&mut pieces));
+            let pieces = self.separate_pieces(&placements, f, &ops, pieces);
+            let mut frame_nodes = BTreeMap::new();
+            for p in &placements {
+                if let Some(name) = p.name.as_ref().filter(|n| node_worthy(n)) {
+                    frame_nodes.insert(
+                        name.clone(),
+                        ClipNode {
+                            matrix: p.matrix,
+                            character_id: p.character_id,
+                        },
+                    );
+                }
+                if self.is_sprite(p.character_id) {
+                    self.collect_nodes(p.character_id, f, p.matrix, 8, &mut frame_nodes);
+                }
+            }
+            frames.push(ClipFrame { ops, pieces });
+            nodes.push(frame_nodes);
+        }
+        (frames, nodes)
+    }
+}
+
+/// Ids of every character a timeline places.
+fn placed_ids(tags: &[Tag<'static>]) -> Vec<u16> {
+    let mut ids: Vec<u16> = tags
+        .iter()
+        .filter_map(|t| match t {
+            Tag::PlaceObject(p) => match p.action {
+                swf::PlaceObjectAction::Place(id) | swf::PlaceObjectAction::Replace(id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn interpolate_ops(s: &mut DrawOp, e: &DrawOp, t: f32) {
     if s.path.len() == e.path.len() {
-        for (a, b) in s.path.iter_mut().zip(e.path.iter()) {
+        for (a, b) in Arc::make_mut(&mut s.path).iter_mut().zip(e.path.iter()) {
             match (a, b) {
                 (PathSeg::Move(x1, y1), PathSeg::Move(x2, y2))
                 | (PathSeg::Line(x1, y1), PathSeg::Line(x2, y2)) => {
@@ -1317,7 +1839,8 @@ fn decode_lossless(b: &swf::DefineBitsLossless) -> Option<BitmapImage> {
         }
         swf::BitmapFormat::ColorMap8 { num_colors } => {
             let bpp = if v2 { 4 } else { 3 };
-            let table_len = num_colors as usize * bpp;
+            // The file stores the palette size minus one.
+            let table_len = (num_colors as usize + 1) * bpp;
             if raw.len() < table_len {
                 return None;
             }
@@ -1346,6 +1869,13 @@ fn decode_lossless(b: &swf::DefineBitsLossless) -> Option<BitmapImage> {
         }
     }
     rgba.resize((w * h * 4) as usize, 0);
+    // SWF stores these premultiplied already; just enforce it for bad files.
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        for c in &mut px[..3] {
+            *c = (*c).min(a);
+        }
+    }
     Some(BitmapImage {
         width: w,
         height: h,
@@ -1353,8 +1883,124 @@ fn decode_lossless(b: &swf::DefineBitsLossless) -> Option<BitmapImage> {
     })
 }
 
+/// Root object holding the art for a character that faces the other way.
+const FLIPPED_ART: &str = "theCharFlip";
+
+/// Decode every bitmap a clip embeds.
+fn decode_images(tags: &[Tag<'_>]) -> BTreeMap<u16, BitmapImage> {
+    let mut images = BTreeMap::new();
+    let mut tables: &[u8] = &[];
+    for tag in tags {
+        let (id, image) = match tag {
+            Tag::JpegTables(data) => {
+                tables = data;
+                continue;
+            }
+            Tag::DefineBitsLossless(b) => (b.id, decode_lossless(b)),
+            Tag::DefineBits { id, jpeg_data } => {
+                (*id, decode_encoded(&[tables, jpeg_data].concat(), None))
+            }
+            Tag::DefineBitsJpeg2 { id, jpeg_data } => (*id, decode_encoded(jpeg_data, None)),
+            Tag::DefineBitsJpeg3(b) => (b.id, decode_encoded(b.data, Some(b.alpha_data))),
+            _ => continue,
+        };
+        if let Some(image) = image {
+            images.insert(id, image);
+        }
+    }
+    images
+}
+
+/// Decode an embedded JPEG (or PNG/GIF) with an optional zlib alpha plane.
+fn decode_encoded(data: &[u8], alpha: Option<&[u8]>) -> Option<BitmapImage> {
+    use std::io::Read;
+    // Old Flash files put a stray end/start marker pair ahead of, or between,
+    // the tables and the picture.
+    let clean;
+    let data = if data.windows(4).any(|w| w == [0xFF, 0xD9, 0xFF, 0xD8]) {
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            if data[i..].starts_with(&[0xFF, 0xD9, 0xFF, 0xD8]) {
+                i += 4;
+            } else {
+                out.push(data[i]);
+                i += 1;
+            }
+        }
+        if !out.starts_with(&[0xFF, 0xD8]) {
+            out.splice(0..0, [0xFF, 0xD8]);
+        }
+        clean = out;
+        &clean[..]
+    } else {
+        data
+    };
+    let img = image::load_from_memory(data).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    let mut rgba = img.into_raw();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    if let Some(alpha) = alpha.filter(|a| !a.is_empty()) {
+        let mut plane = Vec::new();
+        if flate2::read::ZlibDecoder::new(alpha).read_to_end(&mut plane).is_ok() {
+            // The colours of these are premultiplied already.
+            for (px, a) in rgba.chunks_exact_mut(4).zip(plane) {
+                px[3] = a;
+                for c in &mut px[..3] {
+                    *c = (*c).min(a);
+                }
+            }
+        }
+    }
+    Some(BitmapImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Import an SWF (possibly encrypted) into Zapper's clip format.
 pub fn import_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
+    import(id, data, Purpose::Still)
+}
+
+/// Import a part of a modular character: clothes, a head part or a set of
+/// limbs. Frames cover nested animation, and `exports` holds the drawings the
+/// original looked up by name.
+pub fn import_part(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
+    import(id, data, Purpose::Part)
+}
+
+/// Import an action of a modular character. Its frames have a [`Mark::Slot`]
+/// wherever one of the character's own parts belongs.
+pub fn import_rig(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
+    import(id, data, Purpose::Rig)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Still,
+    Whole,
+    Part,
+    Rig,
+}
+
+/// Like [`import_clip`], for art that is drawn as a whole: props, effects and
+/// ready-made characters.
+///
+/// Many of these have a one-frame main timeline with the animation in a nested
+/// clip. Flash plays nested clips on their own, so `frames` is extended here to
+/// cover the nested animation instead of freezing on the first frame.
+pub fn import_animated_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
+    import(id, data, Purpose::Whole)
+}
+
+fn import(id: &str, data: &[u8], purpose: Purpose) -> anyhow::Result<Clip> {
     let bytes = decrypt_asset_owned(data)?;
     let buf = swf::decompress_swf(&bytes[..])
         .map_err(|e| anyhow::anyhow!("decompress {}: {e}", id))?;
@@ -1380,13 +2026,21 @@ pub fn import_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
         tags.push(unsafe { std::mem::transmute(tag) });
     }
 
+    let rig = purpose == Purpose::Rig;
+    let slots = if rig { body_slots(&tags) } else { HashMap::new() };
     let mut importer = Importer {
+        rig,
+        slots,
         symbols: HashMap::new(),
+        fonts: HashMap::new(),
         ops_cache: HashMap::new(),
         node_cache: HashMap::new(),
         placements_cache: HashMap::new(),
+        shape_cache: HashMap::new(),
+        cycle_cache: HashMap::new(),
     };
-    let root_tags = register_definitions(tags, &mut importer.symbols);
+    let images = decode_images(&tags);
+    let root_tags = register_definitions(tags, &mut importer.symbols, &mut importer.fonts);
 
     // Root labels and frame count.
     let encoding = swf::SwfStr::encoding_for_version(parsed.header.version());
@@ -1404,34 +2058,22 @@ pub fn import_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
             _ => {}
         }
     }
-    let total_frames = show_frames.max(1).min(2048);
-
-    let mut frames = Vec::with_capacity(total_frames as usize);
-    let mut nodes = Vec::with_capacity(total_frames as usize);
-    for f in 0..total_frames {
-        let mut placements = run_timeline(&root_tags, f);
-        placements.sort_by_key(|p| p.name.as_deref() != Some("shaderObj"));
-        let mut ops = Vec::new();
-        let mut frame_nodes = BTreeMap::new();
-        for p in &placements {
-            if let Some(name) = p.name.as_ref().filter(|n| node_worthy(n)) {
-                frame_nodes.insert(
-                    name.clone(),
-                    ClipNode {
-                        matrix: p.matrix,
-                        character_id: p.character_id,
-                    },
-                );
-            }
-            if importer.is_sprite(p.character_id) {
-                let cid = p.character_id;
-                importer.collect_nodes(cid, f, p.matrix, 8, &mut frame_nodes);
-            }
-            importer.compose_placement(p, f, Mat::IDENTITY, Cx::IDENTITY, 1.0, None, &mut ops);
+    let mut total_frames = show_frames.clamp(1, 2048);
+    if purpose != Purpose::Still && total_frames == 1 {
+        for p in run_timeline(&root_tags, 0) {
+            total_frames = combined_cycle(total_frames, importer.cycle(p.character_id));
         }
-        frames.push(ClipFrame { ops });
-        nodes.push(frame_nodes);
+        total_frames = total_frames.min(2048);
     }
+
+    let has_flip = run_timeline(&root_tags, 0)
+        .iter()
+        .any(|p| p.name.as_deref() == Some(FLIPPED_ART));
+    let (frames, nodes) = importer.flatten_root(&root_tags, total_frames, FLIPPED_ART, purpose == Purpose::Whole);
+    let flipped = has_flip.then(|| {
+        let (frames, nodes) = importer.flatten_root(&root_tags, total_frames, "theChar", false);
+        Box::new(FlippedArt { frames, nodes })
+    });
 
     // Exported symbol classes (facial parts and other library items).
     let mut exports = Vec::new();
@@ -1444,16 +2086,29 @@ pub fn import_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
                     || link.id == 0
                     || seen_exports.contains_key(&class_name)
                     || !importer.is_sprite(link.id)
+                    || rig
+                    // Pieces of other drawings, never used on their own.
+                    || (purpose == Purpose::Part && class_name.contains("_fla."))
                 {
                     continue;
                 }
                 seen_exports.insert(class_name.clone(), link.id);
-                let nf = importer.sprite_frames(link.id).unwrap_or(1).clamp(1, 512);
+                let nf = if purpose == Purpose::Part {
+                    importer.cycle(link.id)
+                } else {
+                    importer.sprite_frames(link.id).unwrap_or(1)
+                };
+                let nf = nf.clamp(1, 512);
+                let pair = ["eye", "glasses"].iter().any(|p| class_name.starts_with(p));
                 let mut sym_frames = Vec::with_capacity(nf as usize);
                 let mut sym_nodes = Vec::with_capacity(nf as usize);
                 for f in 0..nf {
-                    let ops = importer.sprite_frame(link.id, f);
-                    sym_frames.push(ClipFrame { ops: (*ops).clone() });
+                    if pair {
+                        sym_frames.push(importer.symbol_frame(link.id, f));
+                    } else {
+                        let ops = importer.sprite_frame(link.id, f);
+                        sym_frames.push(ClipFrame { ops: (*ops).clone(), pieces: Vec::new() });
+                    }
                     let mut map = BTreeMap::new();
                     importer.collect_nodes(link.id, f, Mat::IDENTITY, 8, &mut map);
                     sym_nodes.push(map);
@@ -1474,16 +2129,6 @@ pub fn import_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
         }
     }
 
-    // Embedded lossless bitmaps (some props use bitmap fills).
-    let mut images = BTreeMap::new();
-    for tag in &parsed.tags {
-        if let Tag::DefineBitsLossless(b) = tag {
-            if let Some(img) = decode_lossless(b) {
-                images.insert(b.id, img);
-            }
-        }
-    }
-
     Ok(Clip {
         id: id.to_string(),
         frame_rate,
@@ -1495,7 +2140,54 @@ pub fn import_clip(id: &str, data: &[u8]) -> anyhow::Result<Clip> {
         exports,
         images,
         stop_frame,
+        flipped,
     })
+}
+
+/// Symbols that are places for a body part, with the kind of part and the name
+/// of the drawing. The file says so through the class each symbol is based on:
+/// `body` is based on `anifire.core.GoUpper`.
+fn body_slots(tags: &[Tag<'_>]) -> HashMap<u16, (String, String)> {
+    use swf::avm2::{read::Reader, types::Multiname};
+    let mut based_on: HashMap<String, String> = HashMap::new();
+    let mut names = Vec::new();
+    for tag in tags {
+        let code = match tag {
+            Tag::DoAbc(data) => *data,
+            Tag::DoAbc2(abc) => abc.data,
+            Tag::SymbolClass(links) => {
+                let encoding = swf::SwfStr::encoding_for_version(9);
+                names.extend(links.iter().map(|l| (l.id, l.class_name.to_string_lossy(encoding))));
+                continue;
+            }
+            _ => continue,
+        };
+        let Ok(file) = Reader::new(code).read() else {
+            continue;
+        };
+        let pool = &file.constant_pool;
+        let name = |index: u32| -> Option<String> {
+            let Multiname::QName { name, .. } = pool.multinames.get(index.checked_sub(1)? as usize)?
+            else {
+                return None;
+            };
+            let text = pool.strings.get(name.0.checked_sub(1)? as usize)?;
+            Some(String::from_utf8_lossy(text).into_owned())
+        };
+        for class in &file.instances {
+            if let (Some(own), Some(base)) = (name(class.name.0), name(class.super_name.0)) {
+                based_on.insert(own, base);
+            }
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(id, name)| {
+            let base = based_on.get(&name).filter(|b| b.starts_with("Go"))?;
+            let kind = if base.contains("Hand") { "GoHands" } else { base };
+            Some((id, (kind.to_string(), name)))
+        })
+        .collect()
 }
 
 /// Scan the SWF's ActionScript bytecode for an `addFrameScript(..., stop)`
@@ -1578,6 +2270,31 @@ impl ClipCache {
     }
 
     pub fn load(&self, path: &Path) -> anyhow::Result<Arc<Clip>> {
+        self.load_with(path, import_clip)
+    }
+
+    /// Load through [`import_animated_clip`].
+    ///
+    /// A path must always be loaded the same way, since it is the cache key.
+    pub fn load_animated(&self, path: &Path) -> anyhow::Result<Arc<Clip>> {
+        self.load_with(path, import_animated_clip)
+    }
+
+    /// Load through [`import_part`].
+    pub fn load_part(&self, path: &Path) -> anyhow::Result<Arc<Clip>> {
+        self.load_with(path, import_part)
+    }
+
+    /// Load through [`import_rig`].
+    pub fn load_rig(&self, path: &Path) -> anyhow::Result<Arc<Clip>> {
+        self.load_with(path, import_rig)
+    }
+
+    fn load_with(
+        &self,
+        path: &Path,
+        import: fn(&str, &[u8]) -> anyhow::Result<Clip>,
+    ) -> anyhow::Result<Arc<Clip>> {
         let mtime = std::fs::metadata(path)?.modified()?;
         {
             let entries = self.entries.lock().unwrap();
@@ -1588,7 +2305,7 @@ impl ClipCache {
             }
         }
         let data = std::fs::read(path)?;
-        let clip = import_clip(
+        let clip = import(
             &path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -1757,4 +2474,30 @@ fn pcm_to_wav(data: &[u8], sample_rate: u32, stereo: bool, is_16_bit: bool) -> V
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(data);
     out
+}
+
+#[cfg(test)]
+mod bitmap_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// The file stores the palette size minus one.
+    #[test]
+    fn palette_images_keep_their_last_colour_and_alignment() {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        // Three colours, then two rows of three pixels padded to four bytes.
+        z.write_all(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+        z.write_all(&[0, 1, 2, 0, 2, 1, 0, 0]).unwrap();
+        let image = decode_lossless(&swf::DefineBitsLossless {
+            version: 1,
+            id: 1,
+            format: swf::BitmapFormat::ColorMap8 { num_colors: 2 },
+            width: 3,
+            height: 2,
+            data: z.finish().unwrap().into(),
+        })
+        .unwrap();
+        let (r, g, b) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+        assert_eq!(image.rgba, [r, g, b, b, g, r].concat());
+    }
 }

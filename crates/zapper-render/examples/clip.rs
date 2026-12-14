@@ -50,9 +50,9 @@ fn main() {
         ty: pad - lo.1 * scale,
     };
     let mut palette = Palette::default();
-    if let Ok(hex) = std::env::var("ZAPPER_SHADER") {
+    if let Ok(hex) = std::env::var("ZAPPER_SKIN") {
         if let Some(c) = zapper_core::parse_hex(&hex) {
-            palette.roles.insert("shaderObj".into(), c);
+            palette.roles.insert("ccSkinColor".into(), c);
         }
     }
     match symbol.as_deref() {

@@ -3497,6 +3497,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "image",
  "serde",
  "serde_json",
  "tiny-skia",
@@ -3513,6 +3514,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "image",
  "quick-xml",
  "rayon",
  "serde",
@@ -3534,6 +3536,15 @@ dependencies = [
 [[package]]
 name = "zapper-cli"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "zapper-assets",
+ "zapper-audio",
+ "zapper-core",
+ "zapper-export",
+ "zapper-render",
+]
 
 [[package]]
 name = "zapper-core"
@@ -3564,6 +3575,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "image",
+ "rayon",
  "serde_json",
  "tiny-skia",
  "zapper-assets",

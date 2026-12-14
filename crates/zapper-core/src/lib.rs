@@ -34,9 +34,11 @@ pub const COLOR_ROLES: &[(&str, &str, &str)] = &[
     ("ccLowerMinor", "Bottoms detail", "#FFFFFF"),
     ("ccDecMajor", "Face paint", "#FFFFFF"),
     ("ccDecMinor", "Face paint detail", "#000000"),
-    ("ccBackMajor", "Hair back", "#000000"),
-    ("ccBackMinor", "Hair back detail", "#000000"),
+    ("ccBackMajor", "Back", "#000000"),
+    ("ccBackMinor", "Back detail", "#000000"),
     ("ccHandMain", "Hands", "#FFCE95"),
+    ("ccHandMinor", "Hands detail", "#000000"),
+    ("ccFaceHairColor", "Facial hair", "#000000"),
     ("ccEarrings", "Earrings", "#FFD700"),
     ("ccColorA", "Theme color A", "#993333"),
     ("ccColorB", "Theme color B", "#336699"),
@@ -222,6 +224,9 @@ pub enum AssetKind {
 pub struct CompositeBackground {
     pub background: String,
     pub layers: Vec<CompositeLayer>,
+    /// Recoloring of the backdrop itself.
+    #[serde(default)]
+    pub colors: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,6 +239,8 @@ pub struct CompositeLayer {
     pub scale_y: f32,
     pub rotation: f32,
     pub face: i32,
+    #[serde(default)]
+    pub colors: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -263,6 +270,9 @@ pub struct ComponentDef {
     /// (`GoUpper/001.swf`).
     #[serde(default = "default_true")]
     pub nested: bool,
+    /// Body shapes it is made for; empty when it suits all.
+    #[serde(default)]
+    pub shapes: Vec<String>,
 }
 
 pub fn default_true() -> bool {
@@ -341,7 +351,10 @@ pub struct BodyShape {
     pub thumb: Option<String>,
     pub colors: BTreeMap<String, String>,
     pub components: BTreeMap<String, String>,
-    pub parts: BTreeMap<String, String>,
+    /// The parts of this shape's ready-made character, placed as designed.
+    pub parts: BTreeMap<String, PartChoice>,
+    #[serde(default)]
+    pub figure: Figure,
     pub actions: Vec<ActionDef>,
 }
 
@@ -431,10 +444,10 @@ impl ThemeCatalog {
                 }
             }
         }
-        for a in &self.actions {
-            if !out.iter().any(|x| x.id == a.id) {
-                out.push(a.clone());
-            }
+        // The shared list comes from one of the shapes and names actions that
+        // others do not have.
+        if out.is_empty() {
+            out = self.actions.clone();
         }
         out
     }
@@ -473,7 +486,7 @@ pub enum CharacterKind {
     Imported,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PartChoice {
     pub id: String,
     #[serde(default = "default_state")]
@@ -493,6 +506,29 @@ pub struct PartChoice {
     /// apart by this many pixels (left plus half, right minus half).
     #[serde(default)]
     pub offset: f32,
+    /// Colours that belong to this part alone, by role. Face decorations use
+    /// them, since a face can wear the same one twice in different colours.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub colors: BTreeMap<String, String>,
+}
+
+/// Proportions of a modular character: the sizes of the whole body and of the
+/// head on it, and how far the head is moved from the neck.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Figure {
+    pub body: (f32, f32),
+    pub head: (f32, f32),
+    pub head_at: (f32, f32),
+}
+
+impl Default for Figure {
+    fn default() -> Self {
+        Self {
+            body: (1.0, 1.0),
+            head: (1.0, 1.0),
+            head_at: (0.0, 0.0),
+        }
+    }
 }
 
 impl Default for PartChoice {
@@ -506,6 +542,7 @@ impl Default for PartChoice {
             scale_y: 1.0,
             rotation: 0.0,
             offset: 0.0,
+            colors: BTreeMap::new(),
         }
     }
 }
@@ -589,7 +626,7 @@ impl MotionPath {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct Character {
     pub id: String,
     pub name: String,
@@ -601,6 +638,8 @@ pub struct Character {
     pub colors: BTreeMap<String, String>,
     #[serde(default)]
     pub parts: BTreeMap<String, PartChoice>,
+    #[serde(default)]
+    pub figure: Figure,
     #[serde(default)]
     pub prebuilt_id: Option<String>,
     #[serde(default)]
@@ -630,36 +669,16 @@ impl Character {
         id: impl Into<String>,
         name: impl Into<String>,
     ) -> Self {
-        let mut colors = BTreeMap::new();
-        for c in &catalog.colors {
-            if let Some(v) = bodyshape.colors.get(&c.role) {
-                colors.insert(c.role.clone(), v.clone());
-            }
-        }
-        for (role, _, hex) in COLOR_ROLES {
-            colors
-                .entry((*role).to_string())
-                .or_insert_with(|| (*hex).to_string());
-        }
-        let mut parts = BTreeMap::new();
-        for (cat, part_id) in &bodyshape.parts {
-            parts.insert(
-                cat.clone(),
-                PartChoice {
-                    id: part_id.clone(),
-                    state: "default".into(),
-                    ..Default::default()
-                },
-            );
-        }
         Self {
             id: id.into(),
             name: name.into(),
             theme_id: catalog.id.clone(),
             kind: CharacterKind::Modular,
             bodyshape: bodyshape.id.clone(),
-            colors,
-            parts,
+            // Colours the design does not choose stay as the artist drew them.
+            colors: bodyshape.colors.clone(),
+            parts: bodyshape.parts.clone(),
+            figure: bodyshape.figure,
             prebuilt_id: None,
             thumb: bodyshape.thumb.clone(),
         }
@@ -679,6 +698,7 @@ impl Character {
             bodyshape: String::new(),
             colors: BTreeMap::new(),
             parts: BTreeMap::new(),
+            figure: Figure::default(),
             prebuilt_id: Some(p.id.clone()),
             thumb: p.thumb.clone(),
         }
@@ -755,6 +775,14 @@ impl Project {
         Some((self.scenes.len() - 1, 0.0))
     }
 
+    /// Bring a project saved by an older version up to date.
+    pub fn upgrade(&mut self) {
+        let height = self.height;
+        for scene in &mut self.scenes {
+            scene.furnish(height);
+        }
+    }
+
     pub fn character(&self, id: &str) -> Option<&Character> {
         self.cast.iter().find(|c| c.id == id)
     }
@@ -777,6 +805,26 @@ impl Project {
         } else {
             self.cast.push(character);
         }
+    }
+}
+
+/// The stage's place on the original studio's canvas. Coordinates in theme
+/// and movie files count from the canvas's corner, not the stage's.
+pub fn studio_offset(stage_height: u32) -> (f32, f32) {
+    // Wide movies are 310 high and show the middle of the 354 high stage.
+    let cut = (354.0 - stage_height as f32).max(0.0) * 0.5;
+    (47.0, 24.0 + cut)
+}
+
+/// `common.bar_stool.swf` to `bar stool`.
+fn piece_name(file: &str) -> String {
+    let stem = file.strip_suffix(".swf").unwrap_or(file);
+    let name = stem.split_once('.').map_or(stem, |(_, name)| name);
+    let words = name.rsplit('.').next().unwrap_or(name).replace('_', " ");
+    let mut letters = words.trim().chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => "Piece".into(),
     }
 }
 
@@ -822,6 +870,72 @@ impl Scene {
         self.actors.iter_mut().find(|a| a.id == id)
     }
 
+    /// Change the background. Like the original, furnished backgrounds are
+    /// taken apart: each piece of furniture becomes a prop of its own, behind
+    /// everything already in the scene, and leaves with the background.
+    pub fn set_background(&mut self, background: Option<SceneBackground>, stage_height: u32) {
+        self.props.retain(|p| !p.attached);
+        self.background = background;
+        self.furnish(stage_height);
+    }
+
+    /// Take a furnished background apart. Does nothing for other backgrounds.
+    pub fn furnish(&mut self, stage_height: u32) {
+        let Some(bg) = self.background.as_mut() else {
+            return;
+        };
+        let Some(composite) = bg.composite.take() else {
+            return;
+        };
+        if !composite.background.is_empty() {
+            bg.file = Some(composite.background.clone());
+        }
+        for (role, hex) in &composite.colors {
+            bg.colors.entry(role.clone()).or_insert_with(|| hex.clone());
+        }
+        let (ox, oy) = studio_offset(stage_height);
+        let mut pieces: Vec<PropObject> = composite
+            .layers
+            .iter()
+            .map(|layer| {
+                let mut p = PropObject::new(layer.file.clone(), piece_name(&layer.file), layer.index);
+                (p.x, p.y) = (layer.x - ox, layer.y - oy);
+                (p.scale_x, p.scale_y) = (layer.scale_x, layer.scale_y);
+                p.rotation = layer.rotation;
+                p.flip = layer.face < 0;
+                p.colors = layer.colors.clone();
+                p.attached = true;
+                p
+            })
+            .collect();
+        pieces.sort_by_key(|p| p.layer);
+        let layers = || {
+            let props = self.props.iter().map(|p| p.layer);
+            let actors = self.actors.iter().map(|a| a.layer);
+            let bubbles = self.bubbles.iter().map(|b| b.layer);
+            props.chain(actors).chain(bubbles).chain(self.effects.iter().map(|e| e.layer))
+        };
+        let lowest = layers().min().unwrap_or(1);
+        // Make room below everything else.
+        let shift = (pieces.len() as i32 + 1 - lowest).max(0);
+        for p in &mut self.props {
+            p.layer += shift;
+        }
+        for a in &mut self.actors {
+            a.layer += shift;
+        }
+        for b in &mut self.bubbles {
+            b.layer += shift;
+        }
+        for e in &mut self.effects {
+            e.layer += shift;
+        }
+        for (i, p) in pieces.iter_mut().enumerate() {
+            p.layer = i as i32 + 1;
+        }
+        self.props.splice(0..0, pieces);
+    }
+
     pub fn next_layer(&self) -> i32 {
         self.actors
             .iter()
@@ -833,7 +947,7 @@ impl Scene {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneBackground {
     pub asset_id: String,
     pub name: String,
@@ -845,9 +959,73 @@ pub struct SceneBackground {
     /// Legacy semantic recoloring of the background art (`ccColorA`, ...).
     #[serde(default)]
     pub colors: BTreeMap<String, String>,
+    /// How far the backdrop was dragged from its usual place.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub x: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub y: f32,
+    /// Size of the backdrop around the middle of the stage.
+    #[serde(default = "default_one")]
+    pub scale: f32,
+    #[serde(default)]
+    pub flip: bool,
+    /// Drawings inside the backdrop that were rearranged, by their depth in it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<u16, BackdropPart>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+/// What was done to one drawing inside a backdrop: a chair, a cloud, a lamp.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BackdropPart {
+    /// How far it was moved, in units of the backdrop.
+    pub x: f32,
+    pub y: f32,
+    /// Size and angle around its own middle.
+    pub scale: f32,
+    pub rotation: f32,
+    pub flip: bool,
+    /// Taken out of the picture.
+    pub removed: bool,
+}
+
+impl Default for BackdropPart {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, flip: false, removed: false }
+    }
+}
+
+impl Default for SceneBackground {
+    fn default() -> Self {
+        Self {
+            asset_id: String::new(),
+            name: String::new(),
+            file: None,
+            color: None,
+            composite: None,
+            colors: BTreeMap::new(),
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            flip: false,
+            parts: BTreeMap::new(),
+        }
+    }
+}
+
+impl SceneBackground {
+    pub fn from_entry(entry: &AssetEntry) -> Self {
+        Self {
+            asset_id: entry.id.clone(),
+            name: entry.name.clone(),
+            file: Some(entry.file.clone()).filter(|f| !f.is_empty()),
+            composite: entry.composite.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Camera {
     /// Screen-space pan offset (classic editor semantics).
     pub x: f32,
@@ -862,13 +1040,37 @@ pub struct Camera {
 
 /// One camera shot key. `x`/`y` use the same screen-space pan convention as
 /// [`Camera`], `time` is scene-local seconds.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CameraKey {
     pub time: f32,
     pub x: f32,
     pub y: f32,
     pub zoom: f32,
     pub rotation: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+            rotation: 0.0,
+            keys: Vec::new(),
+        }
+    }
+}
+
+impl Default for CameraKey {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+            rotation: 0.0,
+        }
+    }
 }
 
 impl Camera {
@@ -943,6 +1145,9 @@ pub struct Actor {
     pub x: f32,
     pub y: f32,
     pub scale: f32,
+    /// Height relative to width. 1 keeps the character's own proportions.
+    #[serde(default = "default_one")]
+    pub stretch: f32,
     pub rotation: f32,
     pub flip: bool,
     pub opacity: f32,
@@ -962,6 +1167,13 @@ pub struct Actor {
     /// separated `x`/`y` values in the movie XML).
     #[serde(default)]
     pub motion: Option<MotionPath>,
+    /// Look straight into the camera, as if talking to the viewer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub look_at_camera: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Actor {
@@ -973,6 +1185,7 @@ impl Actor {
             x: 120.0,
             y: 300.0,
             scale: 1.0,
+            stretch: 1.0,
             rotation: 0.0,
             flip: false,
             opacity: 1.0,
@@ -984,21 +1197,23 @@ impl Actor {
                 action_id: "stand".into(),
                 facial_id: None,
                 looped: true,
+                phase: 0.0,
             }],
             speech: Vec::new(),
             hidden: false,
             anchor: ActorAnchor::Feet,
             motion: None,
+            look_at_camera: false,
         }
     }
 
-    /// Position/scale/rotation/flip at `local_t` seconds, applying an optional
-    /// motion path over the scene.
+    /// Position, width and height scale, rotation and flip at `local_t`
+    /// seconds, applying an optional motion path over the scene.
     pub fn transform_at(
         &self,
         local_t: f32,
         scene_duration: f32,
-    ) -> (f32, f32, f32, f32, bool) {
+    ) -> (f32, f32, f32, f32, f32, bool) {
         let end = if self.duration > 0.0 {
             self.duration
         } else {
@@ -1010,6 +1225,7 @@ impl Actor {
                     p.x,
                     p.y,
                     p.scale_x.max(0.01),
+                    p.scale_y.max(0.01),
                     p.rotation,
                     p.flip,
                 );
@@ -1019,6 +1235,7 @@ impl Actor {
             self.x,
             self.y,
             self.scale.max(0.01),
+            (self.scale * self.stretch).max(0.01),
             self.rotation,
             self.flip,
         )
@@ -1056,6 +1273,17 @@ pub struct ActionCue {
     pub action_id: String,
     pub facial_id: Option<String>,
     pub looped: bool,
+    /// Seconds of this action already played before the cue starts.
+    ///
+    /// Classic movies keep an action running across scene cuts when the same
+    /// character continues the same pose, so a held "sad" slump or a dance
+    /// loop does not restart at every scene.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub phase: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1075,6 +1303,28 @@ pub struct SpeechCue {
     /// set this to `false`.
     #[serde(default = "default_true")]
     pub show_bubble: bool,
+    /// Loudness; 1 is as recorded.
+    #[serde(default = "default_one")]
+    pub volume: f32,
+}
+
+/// How far mouths open for each voice, by [`SpeechCue::voice_key`]: a value
+/// from 0 (closed) to 99 for every 1/[`VOICE_RATE`] s.
+pub type VoiceLevels = std::collections::HashMap<String, Vec<f32>>;
+
+pub const VOICE_RATE: f32 = 24.0;
+
+impl SpeechCue {
+    /// The same for every line that sounds the same.
+    pub fn voice_key(&self) -> String {
+        match &self.audio_file {
+            Some(file) => format!("file:{file}"),
+            None => format!(
+                "say:{}:{}:{}:{}:{}",
+                self.voice, self.pitch, self.speed, self.duration, self.text
+            ),
+        }
+    }
 }
 
 impl Default for SpeechCue {
@@ -1089,6 +1339,7 @@ impl Default for SpeechCue {
             audio_file: None,
             estimate: true,
             show_bubble: true,
+            volume: 1.0,
         }
     }
 }
@@ -1115,6 +1366,9 @@ pub struct PropObject {
     pub colors: BTreeMap<String, String>,
     #[serde(default)]
     pub motion: Option<MotionPath>,
+    /// Came with the scene's background, and leaves with it.
+    #[serde(default)]
+    pub attached: bool,
 }
 
 impl PropObject {
@@ -1136,6 +1390,7 @@ impl PropObject {
             hidden: false,
             colors: BTreeMap::new(),
             motion: None,
+            attached: false,
         }
     }
 
@@ -1296,14 +1551,101 @@ pub struct EffectObject {
     pub opacity: f32,
     pub layer: i32,
     pub start: f32,
+    /// Seconds on screen. Zero lasts until the end of the scene.
     pub duration: f32,
     #[serde(default)]
     pub hidden: bool,
+    /// Whether a shake or flip moves the scene before the camera films it,
+    /// instead of moving the finished picture.
+    #[serde(default)]
+    pub inside_camera: bool,
 }
 
 impl EffectObject {
-    pub fn visible_at(&self, t: f32) -> bool {
-        !self.hidden && t >= self.start - 0.0001 && t <= self.start + self.duration + 0.0001
+    pub fn end(&self, scene_duration: f32) -> f32 {
+        if self.duration <= 0.0 {
+            scene_duration
+        } else {
+            self.start + self.duration
+        }
+    }
+
+    pub fn visible_at(&self, t: f32, scene_duration: f32) -> bool {
+        !self.hidden && t >= self.start - 0.0001 && t <= self.end(scene_duration) + 0.0001
+    }
+
+    /// The built-in effect this is, if it has no artwork of its own.
+    pub fn scripted(&self) -> Option<ScriptedEffect> {
+        ScriptedEffect::from_id(&self.asset_id)
+    }
+}
+
+/// Classic effects that are rules instead of artwork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptedEffect {
+    Earthquake,
+    Hovering,
+    BumpyRide,
+    UpsideDown,
+    Grayscale,
+    Sepia,
+    DoubleRedAlert,
+    FadeIn,
+    FadeOut,
+    Firework,
+    FireSpring,
+}
+
+impl ScriptedEffect {
+    pub const ALL: [ScriptedEffect; 11] = [
+        Self::Earthquake,
+        Self::Hovering,
+        Self::BumpyRide,
+        Self::UpsideDown,
+        Self::Grayscale,
+        Self::Sepia,
+        Self::DoubleRedAlert,
+        Self::FadeIn,
+        Self::FadeOut,
+        Self::Firework,
+        Self::FireSpring,
+    ];
+
+    /// Catalog id, spelled the way the classic themes spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Earthquake => "earthquake",
+            Self::Hovering => "hovering",
+            Self::BumpyRide => "bumpyride",
+            Self::UpsideDown => "upsideDown",
+            Self::Grayscale => "effect_grayscale",
+            Self::Sepia => "effect_spedia",
+            Self::DoubleRedAlert => "dra",
+            Self::FadeIn => "fadeInEx",
+            Self::FadeOut => "fadeOutEx",
+            Self::Firework => "firework",
+            Self::FireSpring => "firespring",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Earthquake => "Earthquake",
+            Self::Hovering => "Hovering",
+            Self::BumpyRide => "Bumpy ride",
+            Self::UpsideDown => "Upside Down",
+            Self::Grayscale => "Grayscale",
+            Self::Sepia => "Sepia",
+            Self::DoubleRedAlert => "Double Red Alert",
+            Self::FadeIn => "Fade In",
+            Self::FadeOut => "Fade Out",
+            Self::Firework => "Firework",
+            Self::FireSpring => "Fire Spring",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.id() == id)
     }
 }
 
@@ -1318,6 +1660,9 @@ pub struct ActorPose {
     pub action_time: f32,
     pub action_frame: u32,
     pub action_frames: u32,
+    /// Whether the action repeats. The renderer wraps or holds using the
+    /// clip's real length, because catalog frame counts are often wrong.
+    pub looped: bool,
     pub speaking: bool,
 }
 
@@ -1327,8 +1672,9 @@ pub fn evaluate_actor(actor: &Actor, catalog: &ThemeCatalog, character: &Charact
         action_id: "stand".into(),
         facial_id: None,
         looped: true,
+        phase: 0.0,
     });
-    let action_time = (local_t - cue.time).max(0.0);
+    let action_time = (local_t - cue.time).max(0.0) + cue.phase.max(0.0);
     let def = catalog.action_for(
         if character.kind == CharacterKind::Modular {
             Some(character.bodyshape.as_str())
@@ -1349,9 +1695,10 @@ pub fn evaluate_actor(actor: &Actor, catalog: &ThemeCatalog, character: &Charact
     let speech = actor.speech_at(local_t);
     let mut facial = cue.facial_id.clone().or_else(|| def.and_then(|a| a.facial.clone()));
     if let Some(s) = speech {
-        // Imported movies author an explicit head per scene; keep it instead
-        // of forcing the generic talking face over it.
-        if cue.facial_id.is_none() && s.time <= local_t && local_t <= s.time + s.duration {
+        // Ready-made characters have whole talking heads. Others keep their
+        // expression and only move the mouth, as do imported movies, which
+        // choose a head for every scene.
+        if character.kind == CharacterKind::Prebuilt && cue.facial_id.is_none() && s.time <= local_t && local_t <= s.time + s.duration {
             facial = Some(if s.text.ends_with('?') {
                 "head_talk_a".into()
             } else {
@@ -1365,6 +1712,7 @@ pub fn evaluate_actor(actor: &Actor, catalog: &ThemeCatalog, character: &Charact
         action_time,
         action_frame: frame,
         action_frames,
+        looped,
         speaking: speech.is_some(),
     }
 }
@@ -1404,6 +1752,46 @@ pub fn format_time(t: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_camera_shows_the_scene_at_normal_size() {
+        assert_eq!(Scene::default().camera.zoom, 1.0);
+        assert_eq!(CameraKey::default().zoom, 1.0);
+    }
+
+    #[test]
+    fn projects_saved_before_stretching_still_open() {
+        let character = Character::default();
+        let mut json = serde_json::to_value(Actor::new(&character, 1)).unwrap();
+        json.as_object_mut().unwrap().remove("stretch");
+        let mut actor: Actor = serde_json::from_value(json).unwrap();
+        actor.scale = 2.0;
+        let (_, _, w, h, _, _) = actor.transform_at(0.0, 1.0);
+        assert_eq!((w, h), (2.0, 2.0));
+        actor.stretch = 0.5;
+        assert_eq!(actor.transform_at(0.0, 1.0).3, 1.0);
+    }
+
+    #[test]
+    fn an_effect_without_a_length_lasts_the_whole_scene() {
+        let effect = EffectObject {
+            id: "fx".into(),
+            asset_id: "earthquake".into(),
+            name: String::new(),
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            layer: 0,
+            start: 0.0,
+            duration: 0.0,
+            hidden: false,
+            inside_camera: false,
+        };
+        assert!(effect.visible_at(9.9, 10.0) && !effect.visible_at(10.1, 10.0));
+        assert_eq!(effect.scripted(), Some(ScriptedEffect::Earthquake));
+    }
 
     #[test]
     fn shading_preserves_outlines() {

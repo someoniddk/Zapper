@@ -134,6 +134,12 @@ zapper-cli export movie.zip movie.mp4 --height 1080
 Run the tests with `cargo test --workspace`. Tests that need the classic artwork
 pass without doing anything when it is missing.
 
+## License
+
+Zapper's own code is under the [MIT License](LICENSE). That does not cover the
+classic GoAnimate artwork, including what is seen in the screenshots, or the Droid
+Sans fonts, which have their own license (Apache 2.0).
+
 ## Disclaimer
 
 Zapper is a fan project. It is not affiliated with or endorsed by Vyond, GoAnimate

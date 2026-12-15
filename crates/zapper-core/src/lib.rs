@@ -555,8 +555,60 @@ pub fn default_one() -> f32 {
     1.0
 }
 
-/// One sampled key on an actor/prop motion path. Times are seconds relative to
-/// the start of the owning object.
+/// How an object goes from one keyframe to the next.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Ease {
+    /// At the same speed all the way.
+    #[default]
+    Steady,
+    /// Starts slowly and ends slowly.
+    Smooth,
+    /// Starts slowly.
+    SpeedUp,
+    /// Ends slowly.
+    SlowDown,
+    /// Stays put, then jumps to the next keyframe.
+    Jump,
+}
+
+impl Ease {
+    pub const ALL: [Ease; 5] = [Self::Steady, Self::Smooth, Self::SpeedUp, Self::SlowDown, Self::Jump];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Steady => "Steady",
+            Self::Smooth => "Smooth",
+            Self::SpeedUp => "Speed up",
+            Self::SlowDown => "Slow down",
+            Self::Jump => "Jump",
+        }
+    }
+
+    /// How far along the way the object is, 0 to 1, after `u` of the time.
+    pub fn shape(self, u: f32) -> f32 {
+        let u = u.clamp(0.0, 1.0);
+        match self {
+            Self::Steady => u,
+            Self::Smooth => u * u * (3.0 - 2.0 * u),
+            Self::SpeedUp => u * u,
+            Self::SlowDown => 1.0 - (1.0 - u) * (1.0 - u),
+            Self::Jump => {
+                if u >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    pub fn is_steady(&self) -> bool {
+        *self == Self::Steady
+    }
+}
+
+/// One key on an actor/prop motion path. Times are seconds: for a character
+/// from when it appears, for a prop from the start of the scene.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MotionPoint {
     pub t: f32,
@@ -566,6 +618,12 @@ pub struct MotionPoint {
     pub scale_y: f32,
     pub rotation: f32,
     pub flip: bool,
+    /// How visible, 0 to 1, together with the object's own opacity.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub opacity: f32,
+    /// How it moves on to the next key.
+    #[serde(default, skip_serializing_if = "Ease::is_steady")]
+    pub ease: Ease,
 }
 
 impl Default for MotionPoint {
@@ -578,6 +636,8 @@ impl Default for MotionPoint {
             scale_y: 1.0,
             rotation: 0.0,
             flip: false,
+            opacity: 1.0,
+            ease: Ease::Steady,
         }
     }
 }
@@ -610,7 +670,12 @@ impl MotionPath {
             let (a, b) = (pair[0], pair[1]);
             if t >= a.t && t <= b.t {
                 let span = (b.t - a.t).max(0.0001);
-                let u = ((t - a.t) / span).clamp(0.0, 1.0);
+                let raw = ((t - a.t) / span).clamp(0.0, 1.0);
+                let u = a.ease.shape(raw);
+                let flip = match a.ease {
+                    Ease::Jump => if u < 1.0 { a.flip } else { b.flip },
+                    _ => if raw < 0.5 { a.flip } else { b.flip },
+                };
                 return Some(MotionPoint {
                     t,
                     x: a.x + (b.x - a.x) * u,
@@ -618,7 +683,9 @@ impl MotionPath {
                     scale_x: a.scale_x + (b.scale_x - a.scale_x) * u,
                     scale_y: a.scale_y + (b.scale_y - a.scale_y) * u,
                     rotation: a.rotation + (b.rotation - a.rotation) * u,
-                    flip: if u < 0.5 { a.flip } else { b.flip },
+                    flip,
+                    opacity: a.opacity + (b.opacity - a.opacity) * u,
+                    ease: a.ease,
                 });
             }
         }
@@ -1159,6 +1226,9 @@ pub struct Actor {
     pub speech: Vec<SpeechCue>,
     #[serde(default)]
     pub hidden: bool,
+    /// Cannot be picked or dragged on the stage.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     /// Whether `y` is the feet line or the clip origin. Legacy imports use
     /// [`ActorAnchor::Origin`]; new actors use the feet.
     #[serde(default)]
@@ -1205,6 +1275,7 @@ impl Actor {
             }],
             speech: Vec::new(),
             hidden: false,
+            locked: false,
             anchor: ActorAnchor::Feet,
             motion: None,
             look_at_camera: false,
@@ -1244,6 +1315,14 @@ impl Actor {
             self.rotation,
             self.flip,
         )
+    }
+
+    /// How visible the character is at `local_t`: its own opacity, faded by
+    /// its keyframes. Sampled over the same span as [`Self::transform_at`].
+    pub fn opacity_at(&self, local_t: f32, scene_duration: f32) -> f32 {
+        let end = if self.duration > 0.0 { self.duration } else { scene_duration.max(0.0001) };
+        let keyed = self.motion.as_ref().and_then(|m| m.sample(local_t.clamp(0.0, end)));
+        self.opacity * keyed.map_or(1.0, |p| p.opacity.clamp(0.0, 1.0))
     }
 
     pub fn end(&self, scene_duration: f32) -> f32 {
@@ -1419,6 +1498,9 @@ pub struct PropObject {
     pub duration: f32,
     #[serde(default)]
     pub hidden: bool,
+    /// Cannot be picked or dragged on the stage.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     /// Legacy semantic prop colors (`ccColorA`, `ccColorB`, ...).
     #[serde(default)]
     pub colors: BTreeMap<String, String>,
@@ -1449,6 +1531,7 @@ impl PropObject {
             start: 0.0,
             duration: 0.0,
             hidden: false,
+            locked: false,
             colors: BTreeMap::new(),
             motion: None,
             attached: false,
@@ -1488,6 +1571,14 @@ impl PropObject {
             self.rotation,
             self.flip,
         )
+    }
+
+    /// How visible the prop is at `local_t`: its own opacity, faded by its
+    /// keyframes. Sampled over the same span as [`Self::transform_at`].
+    pub fn opacity_at(&self, local_t: f32, scene_duration: f32) -> f32 {
+        let end = if self.duration > 0.0 { self.start + self.duration } else { scene_duration.max(0.0001) };
+        let keyed = self.motion.as_ref().and_then(|m| m.sample(local_t.clamp(0.0, end)));
+        self.opacity * keyed.map_or(1.0, |p| p.opacity.clamp(0.0, 1.0))
     }
 
     pub fn visible_at(&self, t: f32, scene_duration: f32) -> bool {
@@ -1574,6 +1665,9 @@ pub struct Bubble {
     pub layer: i32,
     #[serde(default)]
     pub hidden: bool,
+    /// Cannot be picked or dragged on the stage.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
 }
 
 impl Default for Bubble {
@@ -1596,6 +1690,7 @@ impl Default for Bubble {
             tail_y: 40.0,
             layer: 100,
             hidden: false,
+            locked: false,
         }
     }
 }
@@ -1622,6 +1717,9 @@ pub struct EffectObject {
     pub duration: f32,
     #[serde(default)]
     pub hidden: bool,
+    /// Cannot be picked or dragged on the stage.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     /// Whether a shake or flip moves the scene before the camera films it,
     /// instead of moving the finished picture.
     #[serde(default)]
@@ -1855,6 +1953,7 @@ mod tests {
             start: 0.0,
             duration: 0.0,
             hidden: false,
+            locked: false,
             inside_camera: false,
         };
         assert!(effect.visible_at(9.9, 10.0) && !effect.visible_at(10.1, 10.0));
@@ -1877,5 +1976,59 @@ mod tests {
         s.duration = 6.0;
         p.scenes.push(s);
         assert!((p.duration() - 10.0).abs() < 1e-6);
+    }
+
+    fn two_keys(ease: Ease) -> MotionPath {
+        let a = MotionPoint { t: 0.0, x: 0.0, ease, ..MotionPoint::default() };
+        let b = MotionPoint { t: 1.0, x: 100.0, ..MotionPoint::default() };
+        MotionPath::new(vec![a, b])
+    }
+
+    #[test]
+    fn ease_shapes() {
+        assert_eq!(Ease::Steady.shape(0.25), 0.25);
+        assert!((Ease::Smooth.shape(0.5) - 0.5).abs() < 1e-6);
+        assert!(Ease::Smooth.shape(0.25) < 0.25);
+        assert!((Ease::SpeedUp.shape(0.5) - 0.25).abs() < 1e-6);
+        assert!((Ease::SlowDown.shape(0.5) - 0.75).abs() < 1e-6);
+        assert_eq!(Ease::Jump.shape(0.99), 0.0);
+        for ease in Ease::ALL {
+            assert_eq!(ease.shape(0.0), 0.0, "{ease:?}");
+            assert!((ease.shape(1.0) - 1.0).abs() < 1e-6, "{ease:?}");
+        }
+    }
+
+    #[test]
+    fn sample_uses_the_ease_of_the_key_it_leaves() {
+        assert!((two_keys(Ease::Steady).sample(0.25).unwrap().x - 25.0).abs() < 1e-4);
+        assert!(two_keys(Ease::Smooth).sample(0.25).unwrap().x < 25.0);
+        let jump = two_keys(Ease::Jump);
+        assert_eq!(jump.sample(0.9).unwrap().x, 0.0);
+        assert_eq!(jump.sample(1.0).unwrap().x, 100.0);
+    }
+
+    #[test]
+    fn transparency_is_blended() {
+        let a = MotionPoint { t: 0.0, opacity: 1.0, ..MotionPoint::default() };
+        let b = MotionPoint { t: 1.0, opacity: 0.0, ..MotionPoint::default() };
+        let path = MotionPath::new(vec![a, b]);
+        assert!((path.sample(0.5).unwrap().opacity - 0.5).abs() < 1e-6);
+        let mut actor = Actor::new(&Character::default(), 1);
+        actor.opacity = 0.5;
+        actor.motion = Some(path);
+        assert!((actor.opacity_at(0.5, 4.0) - 0.25).abs() < 1e-6);
+        let mut prop = PropObject::new("p", "p", 1);
+        prop.opacity = 0.5;
+        assert!((prop.opacity_at(0.5, 4.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn old_keys_load_with_defaults() {
+        let json = r#"{"t":0,"x":1,"y":2,"scale_x":1,"scale_y":1,"rotation":0,"flip":false}"#;
+        let key: MotionPoint = serde_json::from_str(json).unwrap();
+        assert_eq!(key.opacity, 1.0);
+        assert_eq!(key.ease, Ease::Steady);
+        let back = serde_json::to_string(&key).unwrap();
+        assert!(!back.contains("opacity") && !back.contains("ease"), "{back}");
     }
 }

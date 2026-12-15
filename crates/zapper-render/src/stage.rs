@@ -506,11 +506,11 @@ impl StageRenderer {
                         // Furniture that stands still is drawn once.
                         let still = prop.motion.is_none() && mixes_plainly(&clip, f);
                         let key = still.then(|| {
-                            let size = (canvas.width(), canvas.height(), prop.opacity);
+                            let size = (canvas.width(), canvas.height(), prop.opacity_at(local_t, scene.duration));
                             format!("{}|{f}|{place:?}|{size:?}|{:?}", prop.asset_id, prop.colors)
                         });
                         let draw = |canvas: &mut Pixmap| {
-                            draw_clip(canvas, &clip, f, place, prop.opacity, &palette);
+                            draw_clip(canvas, &clip, f, place, prop.opacity_at(local_t, scene.duration), &palette);
                         };
                         match key {
                             Some(key) => self.furniture.draw(&mut canvas, key, draw),
@@ -607,7 +607,7 @@ impl StageRenderer {
         let palette = Palette::for_character(&self.catalog, character);
         let m = actor_place(actor, cached.ground, local_t, scene_duration);
         let drawn = self.drawn_pose(actor, &pose, local_t);
-        render_character(canvas, &cached.assets, &palette, world * m, &drawn, actor.opacity);
+        render_character(canvas, &cached.assets, &palette, world * m, &drawn, actor.opacity_at(local_t, scene_duration));
     }
 
     fn drawn_pose(&self, actor: &zapper_core::Actor, pose: &zapper_core::ActorPose, t: f32) -> Pose {
@@ -720,7 +720,7 @@ impl StageRenderer {
         let Some(ops) = frames.get(f).map(|f| f.ops.as_slice()) else {
             return;
         };
-        let alpha = actor.opacity;
+        let alpha = actor.opacity_at(local_t, scene_duration);
 
         // A facial clip takes the place of the built-in head: same position and
         // same depth, so arms raised in front of the face stay in front.
@@ -1358,6 +1358,7 @@ fn auto_bubble(
         tail_y: 34.0,
         layer: 1000,
         hidden: false,
+        locked: false,
     }
 }
 

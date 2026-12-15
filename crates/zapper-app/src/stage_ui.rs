@@ -194,7 +194,8 @@ impl ZapperApp {
         match (path.keys.first(), path.keys.last()) {
             (Some(a), _) if t <= a.t + 0.02 => End::Start,
             (_, Some(b)) if t >= b.t - 0.02 => End::Finish,
-            _ => End::Both,
+            // On a keyframe in the middle, only that keyframe changes.
+            _ => edit::key_at(path, t).map_or(End::Both, End::Key),
         }
     }
 
@@ -272,6 +273,13 @@ impl ZapperApp {
                 self.prefs.muted = !self.prefs.muted;
                 let _ = self.prefs.save();
                 self.seek(self.time);
+            }
+            let layers = icons::button(ui, Icon::Layers, true, "Layers: what is in front (L)");
+            if self.prefs.show_layers {
+                ui.painter().rect_stroke(layers.rect, 4.0, Stroke::new(1.5_f32, TEAL_LIGHT), egui::StrokeKind::Inside);
+            }
+            if layers.clicked() {
+                self.toggle_layers();
             }
             if self.playing && self.play_clock.is_none() {
                 ui.spinner();
@@ -498,16 +506,16 @@ impl ZapperApp {
         let t = self.local_time();
         let scene = &self.project.scenes[self.scene_index];
         let mut all: Vec<(i32, Selection)> = Vec::new();
-        for p in scene.props.iter().filter(|p| p.visible_at(t, scene.duration)) {
+        for p in scene.props.iter().filter(|p| !p.locked && p.visible_at(t, scene.duration)) {
             all.push((p.layer, Selection::Prop(p.id.clone())));
         }
-        for a in scene.actors.iter().filter(|a| a.visible_at(t, scene.duration)) {
+        for a in scene.actors.iter().filter(|a| !a.locked && a.visible_at(t, scene.duration)) {
             all.push((a.layer, Selection::Actor(a.id.clone())));
         }
-        for b in scene.bubbles.iter().filter(|b| b.visible_at(t)) {
+        for b in scene.bubbles.iter().filter(|b| !b.locked && b.visible_at(t)) {
             all.push((b.layer, Selection::Bubble(b.id.clone())));
         }
-        for e in scene.effects.iter().filter(|e| e.visible_at(t, scene.duration)) {
+        for e in scene.effects.iter().filter(|e| !e.locked && e.visible_at(t, scene.duration)) {
             all.push((e.layer, Selection::Effect(e.id.clone())));
         }
         // Same order the renderer draws in; the last hit is on top.
@@ -633,6 +641,10 @@ impl ZapperApp {
     }
 
     fn start_drag(&mut self, grip: Grip, end: End, corners: Corners, from: (f32, f32)) {
+        if edit::is_locked(self.scene(), &self.selected) {
+            self.set_status("This is locked. Unlock it in the Layers window to move it.");
+            return;
+        }
         let targets = if grip == Grip::Move { self.snap_targets(&corners) } else { Targets::default() };
         self.stage_drag = Some(StageDrag {
             scene: self.scene().clone(),
@@ -765,6 +777,10 @@ impl ZapperApp {
             arrow(painter, &line, (b.x - a.x).hypot(b.y - a.y));
         }
         outline(painter, view, &corners, Stroke::new(1.5_f32, SELECT));
+        if edit::is_locked(self.scene(), &what) {
+            // Nothing to take hold of.
+            return;
+        }
         if self.stage_drag.is_none() {
             for (slot, end) in [(0, End::Start), (1, End::Finish)] {
                 if ends[slot].0 == end && ends[slot].1 != corners {

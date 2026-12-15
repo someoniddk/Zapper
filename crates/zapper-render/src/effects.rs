@@ -385,6 +385,7 @@ mod tests {
             start: 0.0,
             duration: 0.0,
             hidden: false,
+            locked: false,
             inside_camera: false,
         }
     }

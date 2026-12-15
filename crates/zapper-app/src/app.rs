@@ -1281,6 +1281,12 @@ impl ZapperApp {
         if pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace) {
             self.delete_selected();
         }
+        if pressed(Modifiers::NONE, Key::K) {
+            self.add_key_here();
+        }
+        if pressed(Modifiers::NONE, Key::L) {
+            self.toggle_layers();
+        }
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
@@ -1322,7 +1328,11 @@ impl ZapperApp {
             )
         });
         if nudge != Vec2::ZERO && !self.playing {
-            self.move_selected(nudge * step);
+            if edit::is_locked(self.scene(), &self.selected) {
+                self.set_status("This is locked. Unlock it in the Layers window to move it.");
+            } else {
+                self.move_selected(nudge * step);
+            }
         }
     }
 
@@ -1375,6 +1385,7 @@ impl ZapperApp {
                 });
             self.stage_panel(ctx);
             self.carry(ctx);
+            self.layers_window(ctx);
         } else {
             self.creator_ui(ctx);
         }

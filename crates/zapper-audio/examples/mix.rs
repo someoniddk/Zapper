@@ -41,6 +41,7 @@ fn main() {
         cues: Vec::new(),
         speech: Vec::new(),
         hidden: false,
+        locked: false,
         anchor: zapper_core::ActorAnchor::Feet,
         motion: None,
         look_at_camera: false,

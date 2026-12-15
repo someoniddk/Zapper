@@ -22,6 +22,8 @@ pub struct Prefs {
     pub muted: bool,
     /// Folder last used to import a movie.
     pub import_dir: Option<PathBuf>,
+    /// The Layers window is open.
+    pub show_layers: bool,
 }
 
 impl Default for Prefs {
@@ -35,6 +37,7 @@ impl Default for Prefs {
             ui_scale: 1.0,
             muted: false,
             import_dir: None,
+            show_layers: false,
         }
     }
 }

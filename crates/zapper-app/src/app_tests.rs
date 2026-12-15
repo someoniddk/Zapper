@@ -349,6 +349,7 @@ fn every_tray_tab_and_window_draws() {
     e.app.show_help = true;
     e.app.show_export = true;
     e.app.show_open = true;
+    e.app.prefs.show_layers = true;
     e.key(Key::I, Modifiers::COMMAND);
     assert!(e.app.import_ui.open);
     e.app.mode = Mode::Creator;
@@ -681,7 +682,7 @@ fn monkey() {
                     e.drag(pos, by);
                 }
                 2 => {
-                    let keys = [Key::Delete, Key::Z, Key::Y, Key::Space, Key::Escape, Key::ArrowLeft, Key::Enter];
+                    let keys = [Key::Delete, Key::Z, Key::Y, Key::Space, Key::Escape, Key::ArrowLeft, Key::Enter, Key::K, Key::L];
                     let key = keys[roll(keys.len() as u64) as usize];
                     let command = matches!(key, Key::Z | Key::Y);
                     e.key(key, if command { Modifiers::COMMAND } else { Modifiers::NONE });
@@ -1128,4 +1129,170 @@ fn characters_hold_props_and_can_be_swapped() {
     assert_eq!((after.character_id.as_str(), after.name.as_str()), ("other", "Other"));
     e.app.selected = what;
     (0..3).for_each(|_| e.step(vec![]));
+}
+
+#[test]
+fn a_locked_object_cannot_be_picked_or_dragged() {
+    let Some(mut e) = Editor::new() else { return };
+    let a = e.app.scene().actors[0].clone();
+    let who = Selection::Actor(a.id.clone());
+    edit::set_locked(e.app.scene_mut(), &who, true);
+    e.app.mark_dirty();
+    let (pos, scale) = e.on_stage(a.x, a.y - 40.0);
+    e.click(pos);
+    assert_ne!(e.app.selected, who, "a click picked a locked character");
+    // Chosen another way, it still stays where it is.
+    e.app.selected = who.clone();
+    (0..2).for_each(|_| e.step(vec![]));
+    e.drag(pos, Vec2::new(60.0, -40.0) * scale);
+    let after = &e.app.scene().actors[0];
+    assert_eq!((after.x, after.y), (a.x, a.y), "a locked character moved");
+}
+
+#[test]
+fn dragging_on_a_keyframe_moves_only_that_key() {
+    let Some(mut e) = Editor::new() else { return };
+    let who = Selection::Actor(e.app.scene().actors[0].id.clone());
+    e.app.selected = who.clone();
+    edit::add_movement(e.app.scene_mut(), &who, 550.0);
+    let middle = edit::motion(e.app.scene(), &who).unwrap().keys[1].t * 0.5;
+    assert_eq!(edit::add_key(e.app.scene_mut(), &who, middle), Some(1));
+    e.app.mark_dirty();
+    e.app.seek(middle);
+    (0..3).for_each(|_| e.step(vec![]));
+    let keys = |e: &Editor| edit::motion(e.app.scene(), &who).unwrap().keys.clone();
+    let before = keys(&e);
+    let c = e.app.corners(&who, middle).unwrap();
+    let (pos, scale) = e.on_stage((c[0].0 + c[2].0) * 0.5, (c[0].1 + c[2].1) * 0.5);
+    e.drag(pos, Vec2::new(40.0, 0.0) * scale);
+    let after = keys(&e);
+    assert!((after[1].x - before[1].x - 40.0).abs() < 1.0, "{before:?} {after:?}");
+    assert_eq!((after[0].x, after[2].x), (before[0].x, before[2].x), "the other keys stay");
+}
+
+#[test]
+fn keyframe_diamonds_can_be_dragged() {
+    let Some(mut e) = Editor::new() else { return };
+    let who = Selection::Actor(e.app.scene().actors[0].id.clone());
+    e.app.selected = who.clone();
+    let scene = e.app.scene_mut();
+    scene.duration = 4.0;
+    scene.actors[0].start = 0.0;
+    // A still character gets its first key at the start along with this one.
+    for t in [1.0, 2.0] {
+        edit::add_key(scene, &who, t);
+    }
+    assert_eq!(edit::motion(e.app.scene(), &who).unwrap().keys.len(), 3);
+    e.app.mark_dirty();
+    (0..3).for_each(|_| e.step(vec![]));
+    let diamond = e
+        .ctx
+        .read_response(crate::timeline::key_diamond_id(&who, 1))
+        .expect("the middle keyframe has a diamond")
+        .rect;
+    let zoom = e.app.timeline_zoom;
+    e.drag(diamond.center(), Vec2::new(0.5 * zoom, 0.0));
+    let t = edit::motion(e.app.scene(), &who).unwrap().keys[1].t;
+    assert!((t - 1.5).abs() < 0.05, "the keyframe is at {t}");
+}
+
+#[test]
+fn k_adds_a_keyframe_at_the_playhead() {
+    let Some(mut e) = Editor::new() else { return };
+    let who = Selection::Actor(e.app.scene().actors[0].id.clone());
+    e.app.scene_mut().actors[0].start = 0.0;
+    e.app.scene_mut().duration = 4.0;
+    e.app.selected = who.clone();
+    e.app.seek(1.0);
+    (0..2).for_each(|_| e.step(vec![]));
+    e.key(Key::K, Modifiers::NONE);
+    let times = |e: &Editor| edit::motion(e.app.scene(), &who).map(|m| m.keys.iter().map(|k| k.t).collect::<Vec<_>>());
+    let keys = times(&e).expect("K made a keyframe");
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0] == 0.0 && (keys[1] - 1.0).abs() < 1e-4, "{keys:?}");
+    e.key(Key::K, Modifiers::NONE);
+    assert_eq!(times(&e).unwrap().len(), 2, "the same key is not added twice");
+    // Undo takes the keyframe away again.
+    e.key(Key::Z, Modifiers::COMMAND);
+    assert!(edit::motion(e.app.scene(), &who).is_none());
+}
+
+/// A character and a prop at the front of the scene: the prop in front.
+fn two_in_front(e: &mut Editor) -> (Selection, Selection) {
+    let scene = e.app.scene_mut();
+    let top = scene.next_layer();
+    scene.actors[0].layer = top;
+    let mut prop = zapper_core::PropObject::new("x", "Box", top + 1);
+    prop.id = "box".into();
+    scene.props.push(prop);
+    let actor = Selection::Actor(scene.actors[0].id.clone());
+    e.app.prefs.show_layers = true;
+    e.app.mark_dirty();
+    // The setup is one step of its own, so undo after it undoes only the test.
+    e.app.history.commit(&e.app.project);
+    (0..3).for_each(|_| e.step(vec![]));
+    (actor, Selection::Prop("box".into()))
+}
+
+fn row(e: &Editor, what: &Selection) -> Rect {
+    e.ctx.read_response(crate::layers::row_id(what)).expect("a row in the Layers window").rect
+}
+
+#[test]
+fn layers_window_restacks_by_dragging() {
+    let Some(mut e) = Editor::new() else { return };
+    let (actor, prop) = two_in_front(&mut e);
+    assert_eq!(edit::layer_list(e.app.scene())[..2], [prop.clone(), actor.clone()]);
+    let (from, onto) = (row(&e, &actor), row(&e, &prop));
+    e.drag(from.center(), Vec2::new(0.0, onto.top() + 2.0 - from.center().y));
+    assert_eq!(edit::layer_list(e.app.scene())[..2], [actor, prop], "the character went in front");
+    e.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(edit::layer_list(e.app.scene())[0], Selection::Prop("box".into()), "undo puts it back");
+}
+
+#[test]
+fn layers_window_selects_and_locks() {
+    let Some(mut e) = Editor::new() else { return };
+    let (actor, _) = two_in_front(&mut e);
+    e.app.selected = Selection::None;
+    e.click(row(&e, &actor).left_center() + Vec2::new(40.0, 0.0));
+    assert_eq!(e.app.selected, actor);
+    let lock = e.ctx.read_response(crate::layers::lock_id(&actor)).expect("a lock button").rect;
+    e.click(lock.center());
+    assert!(edit::is_locked(e.app.scene(), &actor));
+    let show = e.ctx.read_response(crate::layers::show_id(&actor)).expect("a show box").rect;
+    e.click(show.center());
+    assert!(e.app.scene().actors[0].hidden, "unticked, it is hidden in the video");
+    e.key(Key::L, Modifiers::NONE);
+    assert!(!e.app.prefs.show_layers, "L closes the window");
+}
+
+#[test]
+fn arrow_keys_do_not_move_a_locked_object() {
+    let Some(mut e) = Editor::new() else { return };
+    let a = e.app.scene().actors[0].clone();
+    let who = Selection::Actor(a.id.clone());
+    edit::set_locked(e.app.scene_mut(), &who, true);
+    e.app.selected = who;
+    (0..2).for_each(|_| e.step(vec![]));
+    e.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(e.app.scene().actors[0].x, a.x, "a locked character was nudged");
+}
+
+#[test]
+fn closing_layers_mid_drag_forgets_the_drag() {
+    let Some(mut e) = Editor::new() else { return };
+    let (actor, prop) = two_in_front(&mut e);
+    let (from, onto) = (row(&e, &actor), row(&e, &prop));
+    e.step(vec![Event::PointerMoved(from.center())]);
+    e.step(vec![Editor::button(from.center(), true)]);
+    for i in 1..=6 {
+        e.step(vec![Event::PointerMoved(from.center() + Vec2::new(0.0, (onto.top() - from.center().y) * i as f32 / 6.0))]);
+    }
+    e.app.prefs.show_layers = false;
+    e.step(vec![]);
+    e.step(vec![Editor::button(onto.min + Vec2::new(5.0, 2.0), false)]);
+    e.app.prefs.show_layers = true;
+    (0..3).for_each(|_| e.step(vec![]));
+    assert_eq!(edit::layer_list(e.app.scene())[..2], [prop, actor], "an old drag came back");
 }

@@ -77,6 +77,27 @@ preview and the exported video are the same.
   artwork gives it. Actions without such a spot do not show it.
 - **Add scene** starts with everybody where the last scene left them.
 
+## Keyframes and layers
+
+- A movement is a list of keyframes: where the object is, how large, its angle, its
+  direction and how see-through it is. Between two keys it goes *steadily* (the
+  classic way and the default), *smoothly* (slow start and end), *speeding up*,
+  *slowing down*, or it *jumps* at the next key. The choice belongs to the key it
+  leaves. Old projects and imported movies have only steady, fully visible keys.
+- Keyframes of a character count from when it appears; those of a prop from the
+  start of the scene. They stay at least a frame apart and inside the scene.
+- **K** stores the selected character or prop as it is at the playhead. An object
+  that did not move yet also gets a key at the start (or, for a key at the very
+  start, at the end), so there is always something to move from.
+- With the playhead on a key in the middle, dragging, resizing, turning or flipping
+  changes that key only. On the first or last key the path bends along, as enter and
+  exit motions always did; between keys the whole path moves.
+- Removing keys down to one stops the movement where that key was.
+- The Layers window lists the scene front to back. Dragging a row renumbers all
+  layers from the back. "Shown in the video" is the same setting as *Hidden* in the
+  side panel. A locked object cannot be picked or dragged on the stage; it can still
+  be chosen in the Layers window or on the timeline and changed in the side panel.
+
 ## Known differences
 
 - Only some original voices can still be heard (see `ARCHITECTURE.md`). The others

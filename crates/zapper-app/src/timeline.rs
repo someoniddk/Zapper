@@ -97,6 +97,11 @@ pub(crate) fn object_bar_id(what: &Selection) -> egui::Id {
     bar_id("object", &format!("{what:?}"))
 }
 
+/// The diamond of keyframe `i` of an object.
+pub(crate) fn key_diamond_id(what: &Selection, i: usize) -> egui::Id {
+    bar_id("key", &format!("{i} {what:?}"))
+}
+
 pub(crate) fn bar_id(kind: &str, id: &str) -> egui::Id {
     egui::Id::new(("timeline", kind, id))
 }
@@ -1038,7 +1043,85 @@ impl ZapperApp {
                     self.time_bubble(ui, left + (start + x) * zoom, rect.top(), start + from, to - from, note);
                 }
             }
+            if matches!(bar.what, Selection::Actor(_) | Selection::Prop(_)) {
+                // Right-click the bar: a keyframe where it was clicked.
+                let spot = body.id.with("menu_time");
+                if body.secondary_clicked() {
+                    let at = body.interact_pointer_pos().map_or(self.time, |p| (p.x - left) / zoom);
+                    ui.ctx().data_mut(|d| d.insert_temp(spot, at));
+                }
+                let what = bar.what.clone();
+                body.context_menu(|ui| {
+                    if ui.button("Add keyframe here").clicked() {
+                        let at = ui.ctx().data(|d| d.get_temp::<f32>(spot)).unwrap_or(self.time);
+                        let clock = start + self.clock_start(&what);
+                        edit::add_key(self.scene_mut(), &what, edit::frame_of(at - clock));
+                        self.selected = what.clone();
+                        self.mark_dirty();
+                        ui.close_menu();
+                    }
+                });
+            }
+            if on {
+                self.key_diamonds(ui, left, start, rect, &bar.what);
+            }
             body.on_hover_text(&bar.name);
+        }
+    }
+
+    /// When the clock of an object's keyframes starts, in the scene.
+    pub(crate) fn clock_start(&self, what: &Selection) -> f32 {
+        match what {
+            Selection::Actor(id) => self.scene().actor(id).map_or(0.0, |a| a.start),
+            _ => 0.0,
+        }
+    }
+
+    /// Keyframes of the selected character or prop, as diamonds on its bar.
+    fn key_diamonds(&mut self, ui: &mut egui::Ui, left: f32, scene_start: f32, bar: Rect, what: &Selection) {
+        let Some(path) = edit::motion(self.scene(), what).cloned() else { return };
+        let zoom = self.timeline_zoom;
+        let clock = scene_start + self.clock_start(what);
+        for (i, key) in path.keys.iter().enumerate() {
+            let center = egui::pos2(left + (clock + key.t) * zoom, bar.center().y);
+            let r = ui.interact(Rect::from_center_size(center, Vec2::splat(14.0)), key_diamond_id(what, i), Sense::click_and_drag());
+            let size = if r.hovered() || r.dragged() { 6.5 } else { 5.0 };
+            let points = [(0.0, -size), (size, 0.0), (0.0, size), (-size, 0.0)];
+            ui.painter().with_clip_rect(ui.clip_rect()).add(egui::Shape::convex_polygon(
+                points.iter().map(|(x, y)| center + Vec2::new(*x, *y)).collect(),
+                theme::ACCENT,
+                Stroke::new(1.0_f32, Color32::WHITE),
+            ));
+            if let Some(t) = self.dragged_value(ui, &r, key.t) {
+                let used = edit::move_key(self.scene_mut(), what, i, t);
+                self.mark_dirty();
+                let text = format!("Keyframe at {}", zapper_core::format_time(clock + used));
+                egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), r.id.with("time"), |ui| ui.label(text));
+            }
+            if r.clicked() {
+                self.scrub_to(clock + key.t);
+            }
+            r.on_hover_text("Keyframe: drag to change when, right-click for more")
+                .context_menu(|ui| {
+                    if ui.button("Go to").clicked() {
+                        self.scrub_to(clock + key.t);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    for ease in zapper_core::Ease::ALL {
+                        if ui.radio(key.ease == ease, ease.name()).clicked() {
+                            edit::set_ease(self.scene_mut(), what, i, ease);
+                            self.mark_dirty();
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Delete keyframe").clicked() {
+                        edit::delete_key(self.scene_mut(), what, i);
+                        self.mark_dirty();
+                        ui.close_menu();
+                    }
+                });
         }
     }
 

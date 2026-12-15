@@ -76,6 +76,9 @@ pub enum Icon {
     Nose,
     Glasses,
     Extras,
+    Lock,
+    Unlock,
+    Layers,
 }
 
 struct Pen<'a> {
@@ -281,6 +284,30 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             p.line(&[(6.2, 7.0), (7.4, 21.0), (16.6, 21.0), (17.8, 7.0)]);
             p.line(&[(10.2, 10.5), (10.4, 17.5)]);
             p.line(&[(13.8, 10.5), (13.6, 17.5)]);
+        }
+        Icon::Lock | Icon::Unlock => {
+            p.line(&[(5.5, 11.0), (18.5, 11.0), (18.5, 20.5), (5.5, 20.5), (5.5, 11.0)]);
+            p.line(&[(12.0, 14.5), (12.0, 17.0)]);
+            let left = if icon == Icon::Lock { 11.0 } else { 8.5 };
+            let shackle = [(8.5, 7.5), (9.6, 5.0), (12.0, 4.0), (14.4, 5.0), (15.5, 7.5)];
+            if icon == Icon::Lock {
+                let mut line = vec![(8.5, left)];
+                line.extend(shackle);
+                line.push((15.5, 11.0));
+                p.line(&line);
+            } else {
+                // Open: the shackle swings up on its right side.
+                let up: Vec<(f32, f32)> = shackle.iter().map(|(x, y)| (x + 3.0, y - 1.5)).collect();
+                let mut line = vec![(11.5, left - 1.5)];
+                line.extend(up);
+                line.push((18.5, 11.0));
+                p.line(&line);
+            }
+        }
+        Icon::Layers => {
+            p.line(&[(12.0, 3.5), (20.5, 8.0), (12.0, 12.5), (3.5, 8.0), (12.0, 3.5)]);
+            p.line(&[(3.5, 12.0), (12.0, 16.5), (20.5, 12.0)]);
+            p.line(&[(3.5, 16.0), (12.0, 20.5), (20.5, 16.0)]);
         }
         Icon::Close => {
             p.line(&[(5.5, 5.5), (18.5, 18.5)]);

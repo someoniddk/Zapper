@@ -178,6 +178,7 @@ fn with_effect(id: &str, start: f32) -> Project {
         start,
         duration: 20.0,
         hidden: false,
+        locked: false,
         inside_camera: false,
     };
     project(
@@ -346,4 +347,42 @@ fn drawings_in_a_backdrop_come_apart() {
     let without = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
     assert!(before.data() != without.data());
     assert_ne!(r.backdrop_at(&p, &p.scenes[0], at, 0.0), Some(BackdropSpot::Part(depth)));
+}
+
+fn faded(opacity: f32) -> Option<zapper_core::MotionPath> {
+    let key = |t| zapper_core::MotionPoint { t, x: 275.0, y: 330.0, opacity, ..Default::default() };
+    Some(zapper_core::MotionPath::new(vec![key(0.0), key(1.0)]))
+}
+
+/// Keyframes that fade a character or a prop out leave nothing on the stage.
+#[test]
+fn faded_keys_hide_characters_and_props() {
+    let Some((catalog, mut renderer)) = setup("ben10") else {
+        return;
+    };
+    let (mut p, _) = ben(&catalog, "stand", false);
+    let empty = {
+        let mut e = p.clone();
+        e.scenes[0].actors.clear();
+        renderer.render_project(&e, 0.5, 275, 180)
+    };
+    p.scenes[0].actors[0].motion = faded(0.0);
+    let gone = renderer.render_project(&p, 0.5, 275, 180);
+    assert!(gone.data() == empty.data(), "a faded character is still drawn");
+    p.scenes[0].actors[0].motion = faded(1.0);
+    let seen = renderer.render_project(&p, 0.5, 275, 180);
+    assert!(seen.data() != empty.data(), "a visible character is missing");
+
+    let entry = catalog.props.first().expect("a prop");
+    let mut prop = zapper_core::PropObject::new(entry.id.clone(), entry.name.clone(), 2);
+    prop.motion = faded(0.0);
+    let mut q = p.clone();
+    q.scenes[0].actors.clear();
+    q.scenes[0].props.push(prop.clone());
+    let gone = renderer.render_project(&q, 0.5, 275, 180);
+    assert!(gone.data() == empty.data(), "a faded prop is still drawn");
+    prop.motion = faded(1.0);
+    q.scenes[0].props[0] = prop;
+    let seen = renderer.render_project(&q, 0.5, 275, 180);
+    assert!(seen.data() != empty.data(), "a visible prop is missing");
 }

@@ -2,7 +2,7 @@
 
 use zapper_core::{
     new_id, ActionCue, Actor, Bubble, BubbleKind, Camera, CameraKey, EffectObject, MotionPath,
-    MotionPoint, Project, PropObject, Scene, ScriptedEffect, SoundClip, ThemeCatalog,
+    MotionPoint, Project, PropObject, Scene, ScriptedEffect, SoundClip, ThemeCatalog, Ease,
 };
 
 use crate::app::Selection;
@@ -18,6 +18,11 @@ pub fn snapped(t: f32) -> f32 {
     (t / SNAP).round() * SNAP
 }
 
+/// The nearest whole frame, never before the start.
+pub fn frame_of(t: f32) -> f32 {
+    ((t / FRAME).round() * FRAME).max(0.0)
+}
+
 /// Which end of a moving object an edit is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -25,6 +30,8 @@ pub enum End {
     Finish,
     /// The whole path at once.
     Both,
+    /// One keyframe in the middle; the others stay where they are.
+    Key(usize),
 }
 
 /// Where an object is and how large.
@@ -85,6 +92,7 @@ impl Placement {
             scale_y: self.scale_y,
             rotation: self.rotation,
             flip: self.flip,
+            ..MotionPoint::default()
         }
     }
 
@@ -113,6 +121,14 @@ fn edit_path(
         change(&mut after);
         return after;
     };
+    if let End::Key(i) = end {
+        if let Some(key) = path.keys.get_mut(i) {
+            let mut at = Placement::of_key(key);
+            change(&mut at);
+            *key = MotionPoint { t: key.t, opacity: key.opacity, ease: key.ease, ..at.key(0.0) };
+        }
+        return Placement::of_key(&path.keys[0]);
+    }
     let (first, last) = (path.keys[0], path.keys[path.keys.len() - 1]);
     let before = Placement::of_key(if end == End::Finish { &last } else { &first });
     let mut after = before;
@@ -128,7 +144,7 @@ fn edit_path(
         let weight = match end {
             End::Start => 1.0 - along,
             End::Finish => along,
-            End::Both => 1.0,
+            End::Both | End::Key(_) => 1.0,
         };
         key.x += (after.x - before.x) * weight;
         key.y += (after.y - before.y) * weight;
@@ -378,6 +394,151 @@ pub fn remove_movement(scene: &mut Scene, what: &Selection, stage: (f32, f32)) {
     }
 }
 
+/// When the scene ends on the object's own clock. Keyframes of a character
+/// count from when it appears; those of a prop from the start of the scene.
+pub fn clock_end(scene: &Scene, what: &Selection) -> f32 {
+    let start = match what {
+        Selection::Actor(id) => scene.actor(id).map_or(0.0, |a| a.start),
+        _ => 0.0,
+    };
+    (scene.duration - start).max(0.0)
+}
+
+/// The keyframe within half a frame of `t`, the nearest one if two are.
+pub fn key_at(path: &MotionPath, t: f32) -> Option<usize> {
+    let gap = |k: &MotionPoint| (k.t - t).abs();
+    let (i, key) = path.keys.iter().enumerate().min_by(|a, b| gap(a.1).total_cmp(&gap(b.1)))?;
+    (gap(key) <= FRAME * 0.5).then_some(i)
+}
+
+/// Store the object as it is at `t` in a keyframe, and say which one it is.
+/// A key that is already there, or less than a frame away, is used as it is.
+/// An object that does not move yet gets a second key, so there is always
+/// something to move from: at the start, or at the end for a key at the start.
+pub fn add_key(scene: &mut Scene, what: &Selection, t: f32) -> Option<usize> {
+    let length = clock_end(scene, what).max(2.0 * FRAME);
+    let t = t.clamp(0.0, length);
+    if let Some(path) = motion(scene, what).filter(|m| m.keys.len() >= 2) {
+        let near = |k: &MotionPoint| (k.t - t).abs() < FRAME - 1e-4;
+        if let Some(i) = key_at(path, t).or_else(|| path.keys.iter().position(near)) {
+            return Some(i);
+        }
+        let mut key = path.sample(t)?;
+        key.t = t;
+        let mut keys = path.keys.clone();
+        let i = keys.iter().position(|k| k.t > t).unwrap_or(keys.len());
+        keys.insert(i, key);
+        *motion_mut(scene, what)? = Some(MotionPath::new(keys));
+        return Some(i);
+    }
+    let here = keys_of(scene, what)?[0];
+    let (keys, i) = if t >= FRAME {
+        (vec![MotionPoint { t: 0.0, ..here }, MotionPoint { t, ..here }], 1)
+    } else {
+        (vec![MotionPoint { t: 0.0, ..here }, MotionPoint { t: (length - FRAME).max(FRAME), ..here }], 0)
+    };
+    *motion_mut(scene, what)? = Some(MotionPath::new(keys));
+    Some(i)
+}
+
+/// Retime a keyframe. It stays a frame away from its neighbours and inside
+/// the scene. Returns the time it got.
+pub fn move_key(scene: &mut Scene, what: &Selection, i: usize, t: f32) -> f32 {
+    let length = clock_end(scene, what);
+    let Some(Some(path)) = motion_mut(scene, what) else { return t };
+    let n = path.keys.len();
+    if i >= n {
+        return t;
+    }
+    let low = if i > 0 { path.keys[i - 1].t + FRAME } else { 0.0 };
+    let high = if i + 1 < n { path.keys[i + 1].t - FRAME } else { length };
+    let t = t.clamp(low, high.max(low));
+    path.keys[i].t = t;
+    t
+}
+
+/// Remove a keyframe. With one key left the object simply stands there.
+pub fn delete_key(scene: &mut Scene, what: &Selection, i: usize) {
+    let Some(mut keys) = motion(scene, what).map(|m| m.keys.clone()) else { return };
+    if i >= keys.len() {
+        return;
+    }
+    keys.remove(i);
+    if keys.len() >= 2 {
+        if let Some(motion) = motion_mut(scene, what) {
+            *motion = Some(MotionPath::new(keys));
+        }
+        return;
+    }
+    let Some(rest) = keys.first().copied() else { return };
+    store_path(scene, what, vec![rest]);
+    if let Some(motion) = motion_mut(scene, what) {
+        *motion = None;
+    }
+}
+
+/// How the object goes on from keyframe `i`.
+pub fn set_ease(scene: &mut Scene, what: &Selection, i: usize, ease: Ease) {
+    if let Some(Some(path)) = motion_mut(scene, what) {
+        if let Some(key) = path.keys.get_mut(i) {
+            key.ease = ease;
+        }
+    }
+}
+
+/// How visible the object is at keyframe `i`, 0 to 1.
+pub fn set_key_opacity(scene: &mut Scene, what: &Selection, i: usize, opacity: f32) {
+    if let Some(Some(path)) = motion_mut(scene, what) {
+        if let Some(key) = path.keys.get_mut(i) {
+            key.opacity = opacity.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Every object of a scene, the front one first.
+pub fn layer_list(scene: &Scene) -> Vec<Selection> {
+    draw_order(scene).into_iter().rev().map(|(_, s)| s).collect()
+}
+
+/// Put objects in the given order, the first one in front.
+pub fn restack(scene: &mut Scene, front_first: &[Selection]) {
+    let n = front_first.len();
+    for (i, what) in front_first.iter().enumerate() {
+        set_layer(scene, what, (n - i) as i32);
+    }
+}
+
+fn set_layer(scene: &mut Scene, what: &Selection, layer: i32) {
+    match what {
+        Selection::Prop(id) => scene.props.iter_mut().filter(|p| p.id == *id).for_each(|p| p.layer = layer),
+        Selection::Actor(id) => scene.actors.iter_mut().filter(|a| a.id == *id).for_each(|a| a.layer = layer),
+        Selection::Bubble(id) => scene.bubbles.iter_mut().filter(|b| b.id == *id).for_each(|b| b.layer = layer),
+        Selection::Effect(id) => scene.effects.iter_mut().filter(|e| e.id == *id).for_each(|e| e.layer = layer),
+        _ => {}
+    }
+}
+
+/// Whether the object is locked against picking and dragging on the stage.
+pub fn is_locked(scene: &Scene, what: &Selection) -> bool {
+    match what {
+        Selection::Prop(id) => scene.props.iter().any(|p| p.id == *id && p.locked),
+        Selection::Actor(id) => scene.actors.iter().any(|a| a.id == *id && a.locked),
+        Selection::Bubble(id) => scene.bubbles.iter().any(|b| b.id == *id && b.locked),
+        Selection::Effect(id) => scene.effects.iter().any(|e| e.id == *id && e.locked),
+        _ => false,
+    }
+}
+
+pub fn set_locked(scene: &mut Scene, what: &Selection, locked: bool) {
+    match what {
+        Selection::Prop(id) => scene.props.iter_mut().filter(|p| p.id == *id).for_each(|p| p.locked = locked),
+        Selection::Actor(id) => scene.actors.iter_mut().filter(|a| a.id == *id).for_each(|a| a.locked = locked),
+        Selection::Bubble(id) => scene.bubbles.iter_mut().filter(|b| b.id == *id).for_each(|b| b.locked = locked),
+        Selection::Effect(id) => scene.effects.iter_mut().filter(|e| e.id == *id).for_each(|e| e.locked = locked),
+        _ => {}
+    }
+}
+
 /// Every object of a scene in drawing order, the front one last.
 fn draw_order(scene: &Scene) -> Vec<(i32, Selection)> {
     let mut all: Vec<(i32, Selection)> = Vec::new();
@@ -401,14 +562,7 @@ pub fn change_layer(scene: &mut Scene, what: &Selection, forward: bool) -> bool 
     }
     order.swap(i, j);
     for (n, (_, s)) in order.iter().enumerate() {
-        let layer = n as i32 + 1;
-        match s {
-            Selection::Prop(id) => scene.props.iter_mut().filter(|p| p.id == *id).for_each(|p| p.layer = layer),
-            Selection::Actor(id) => scene.actors.iter_mut().filter(|a| a.id == *id).for_each(|a| a.layer = layer),
-            Selection::Bubble(id) => scene.bubbles.iter_mut().filter(|b| b.id == *id).for_each(|b| b.layer = layer),
-            Selection::Effect(id) => scene.effects.iter_mut().filter(|e| e.id == *id).for_each(|e| e.layer = layer),
-            _ => {}
-        }
+        set_layer(scene, s, n as i32 + 1);
     }
     true
 }
@@ -1160,6 +1314,7 @@ mod tests {
             start: 0.0,
             duration: 0.0,
             hidden: false,
+            locked: false,
             inside_camera: false,
         }
     }
@@ -1258,4 +1413,134 @@ mod tests {
             assert!((w - 275.0).abs() < 0.01 && (h - 155.0).abs() < 0.01);
         }
     }
+
+    fn path_of(s: &Scene) -> &MotionPath {
+        s.actors[0].motion.as_ref().expect("a movement")
+    }
+
+    /// An actor sliding from x 0 to x 100 over the first two seconds.
+    fn sliding() -> Scene {
+        let mut s = scene();
+        let key = |t, x| MotionPoint { t, x, y: 200.0, ..MotionPoint::default() };
+        s.actors[0].motion = Some(MotionPath::new(vec![key(0.0, 0.0), key(2.0, 100.0)]));
+        s
+    }
+
+    #[test]
+    fn adding_a_key_keeps_the_movement() {
+        let mut s = sliding();
+        let who = Selection::Actor("a".into());
+        let before: Vec<f32> = (0..=40).map(|i| path_of(&s).sample(i as f32 * 0.05).unwrap().x).collect();
+        assert_eq!(add_key(&mut s, &who, 1.0), Some(1));
+        assert_eq!(path_of(&s).keys.len(), 3);
+        assert!((path_of(&s).keys[1].x - 50.0).abs() < 1e-4);
+        let after: Vec<f32> = (0..=40).map(|i| path_of(&s).sample(i as f32 * 0.05).unwrap().x).collect();
+        for (a, b) in before.iter().zip(&after) {
+            assert!((a - b).abs() < 1e-3, "{a} became {b}");
+        }
+        // A key that is already there is not added twice.
+        assert_eq!(add_key(&mut s, &who, 1.0 + FRAME * 0.4), Some(1));
+        assert_eq!(path_of(&s).keys.len(), 3);
+    }
+
+    #[test]
+    fn adding_a_key_to_a_still_object() {
+        let mut s = scene();
+        let who = Selection::Actor("a".into());
+        assert_eq!(add_key(&mut s, &who, 1.5), Some(1));
+        let keys = &path_of(&s).keys;
+        assert_eq!(keys.len(), 2);
+        assert_eq!((keys[0].t, keys[1].t), (0.0, 1.5));
+        assert!(keys.iter().all(|k| k.x == 100.0 && k.y == 200.0));
+        // At the very start the second key goes to the end of the scene.
+        let mut s = scene();
+        assert_eq!(add_key(&mut s, &who, 0.0), Some(0));
+        let keys = &path_of(&s).keys;
+        assert_eq!(keys.len(), 2);
+        assert!((keys[1].t - (4.0 - FRAME)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn keys_never_cross() {
+        let mut s = sliding();
+        let who = Selection::Actor("a".into());
+        add_key(&mut s, &who, 1.0);
+        let used = move_key(&mut s, &who, 1, 3.0);
+        assert!((used - (2.0 - FRAME)).abs() < 1e-5);
+        let used = move_key(&mut s, &who, 1, -1.0);
+        assert!((used - FRAME).abs() < 1e-5);
+        let used = move_key(&mut s, &who, 2, 9.0);
+        assert!((used - 4.0).abs() < 1e-5, "stays inside the scene");
+        let keys = &path_of(&s).keys;
+        assert!(keys.windows(2).all(|w| w[1].t - w[0].t >= FRAME - 1e-5));
+    }
+
+    #[test]
+    fn deleting_to_one_key_removes_the_motion() {
+        let mut s = sliding();
+        let who = Selection::Actor("a".into());
+        delete_key(&mut s, &who, 0);
+        let a = &s.actors[0];
+        assert!(a.motion.is_none());
+        assert_eq!((a.x, a.y), (100.0, 200.0));
+    }
+
+    #[test]
+    fn dragging_on_a_middle_key_changes_only_it() {
+        let mut s = sliding();
+        let who = Selection::Actor("a".into());
+        add_key(&mut s, &who, 1.0);
+        set_ease(&mut s, &who, 1, Ease::Smooth);
+        set_key_opacity(&mut s, &who, 1, 1.7);
+        place(&mut s, &who, End::Key(1), |p| p.x += 10.0);
+        let keys = &path_of(&s).keys;
+        assert_eq!((keys[0].x, keys[2].x), (0.0, 100.0));
+        assert!((keys[1].x - 60.0).abs() < 1e-4);
+        assert_eq!((keys[1].ease, keys[1].opacity), (Ease::Smooth, 1.0));
+        assert_eq!(key_at(path_of(&s), 1.0 + FRAME * 0.4), Some(1));
+        assert_eq!(key_at(path_of(&s), 1.5), None);
+    }
+
+    #[test]
+    fn restack_renumbers_in_order() {
+        let mut s = scene();
+        s.actors[0].layer = 5;
+        let mut p = PropObject::new("x", "x", 5);
+        p.id = "p".into();
+        s.props.push(p);
+        let b = Bubble { id: "b".into(), layer: 9, ..Bubble::default() };
+        s.bubbles.push(b);
+        let (a, p, b) = (Selection::Actor("a".into()), Selection::Prop("p".into()), Selection::Bubble("b".into()));
+        // Ties are drawn props first, so the actor is in front of the prop.
+        assert_eq!(layer_list(&s), vec![b.clone(), a.clone(), p.clone()]);
+        restack(&mut s, &[p.clone(), b.clone(), a.clone()]);
+        assert_eq!((s.props[0].layer, s.bubbles[0].layer, s.actors[0].layer), (3, 2, 1));
+        assert_eq!(layer_list(&s), vec![p, b, a]);
+    }
+
+    #[test]
+    fn locking_is_remembered() {
+        let mut s = scene();
+        let who = Selection::Actor("a".into());
+        assert!(!is_locked(&s, &who));
+        let json = serde_json::to_string(&s.actors[0]).unwrap();
+        assert!(!json.contains("locked"));
+        set_locked(&mut s, &who, true);
+        assert!(is_locked(&s, &who));
+        assert!(s.actors[0].locked);
+    }
+
+    #[test]
+    fn a_late_characters_keys_end_with_the_scene() {
+        // Its clock starts when it appears, one second into a four second scene.
+        let mut s = sliding();
+        s.actors[0].start = 1.0;
+        let who = Selection::Actor("a".into());
+        assert!((move_key(&mut s, &who, 1, 9.0) - 3.0).abs() < 1e-5);
+        let mut s = scene();
+        s.actors[0].start = 1.0;
+        add_key(&mut s, &who, 0.0);
+        assert!((path_of(&s).keys[1].t - (3.0 - FRAME)).abs() < 1e-5);
+    }
 }
+

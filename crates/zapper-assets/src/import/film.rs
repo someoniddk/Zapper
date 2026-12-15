@@ -302,6 +302,7 @@ fn actor_from_xml(
         }],
         speech: Vec::new(),
         hidden: false,
+        locked: false,
         // Legacy movies position the character clip's skeleton origin, not
         // its feet.
         anchor: zapper_core::ActorAnchor::Origin,
@@ -385,6 +386,7 @@ fn effect_from_xml(node: &XmlNode, offset: (f32, f32)) -> Option<EffectObject> {
         start,
         duration,
         hidden: false,
+        locked: false,
         inside_camera: false,
     })
 }
@@ -429,6 +431,7 @@ fn scripted_effect(node: &XmlNode) -> Option<EffectObject> {
         start,
         duration,
         hidden: false,
+        locked: false,
         inside_camera: false,
     })
 }
@@ -466,6 +469,7 @@ fn prop_from_xml(node: &XmlNode, window: MotionWindow, offset: (f32, f32)) -> Pr
         start: 0.0,
         duration: 0.0,
         hidden: false,
+        locked: false,
         colors: BTreeMap::new(),
         motion: None,
         attached: node.attr("attached") == Some("Y"),
@@ -517,6 +521,7 @@ fn motion_keys(
         scale_y: between(scale_y, 1.0, u),
         rotation,
         flip,
+        ..MotionPoint::default()
     };
 
     let points: Vec<(f32, f32)> = (0..n).map(point).collect();

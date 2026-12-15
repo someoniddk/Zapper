@@ -776,9 +776,85 @@ impl ZapperApp {
 
     // -- Movement ----------------------------------------------------------
 
+    /// Store the selected character or prop as it is now in a keyframe.
+    pub(crate) fn add_key_here(&mut self) {
+        let what = self.selected.clone();
+        if !matches!(what, Selection::Actor(_) | Selection::Prop(_)) {
+            return;
+        }
+        let t = edit::frame_of(self.local_time() - self.clock_start(&what));
+        if edit::add_key(self.scene_mut(), &what, t).is_some() {
+            self.mark_dirty();
+        }
+    }
+
+    /// One line per keyframe: when, how it moves on, how see-through it is.
+    fn keyframes_section(&mut self, ui: &mut egui::Ui, what: &Selection) {
+        theme::section(ui, "Keyframes");
+        if ui
+            .button("Add keyframe (K)")
+            .on_hover_text("Keep how it looks now, at the playhead")
+            .clicked()
+        {
+            self.add_key_here();
+        }
+        let Some(path) = edit::motion(self.scene(), what).cloned() else {
+            theme::muted(ui, "Add keyframes to move, grow, turn or fade at chosen moments.");
+            return;
+        };
+        let start = self.clock_start(what);
+        let movie = self.project.scene_start(self.scene_index) + start;
+        let now = self.local_time() - start;
+        let mut changed = false;
+        for (i, key) in path.keys.iter().enumerate() {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let here = (key.t - now).abs() <= FRAME * 0.5;
+                let time = RichText::new(zapper_core::format_time(start + key.t));
+                let time = if here { time.color(theme::ACCENT).strong() } else { time };
+                if ui.button(time).on_hover_text("Go to this keyframe").clicked() {
+                    self.seek(movie + key.t);
+                }
+                egui::ComboBox::from_id_salt(("key_ease", i))
+                    .selected_text(key.ease.name())
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        for ease in zapper_core::Ease::ALL {
+                            if ui.selectable_label(key.ease == ease, ease.name()).clicked() {
+                                edit::set_ease(self.scene_mut(), what, i, ease);
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("How it moves on to the next keyframe");
+                if icons::sized_button(ui, Icon::Trash, true, "Delete keyframe", 22.0).clicked() {
+                    edit::delete_key(self.scene_mut(), what, i);
+                    changed = true;
+                }
+            });
+            if changed {
+                // The keys changed under us; draw them again next time.
+                break;
+            }
+            ui.horizontal(|ui| {
+                let mut see = ((1.0 - key.opacity) * 100.0).round();
+                ui.label("See-through");
+                if ui.add(theme::slider(&mut see, 0.0..=100.0).suffix(" %").fixed_decimals(0)).changed() {
+                    edit::set_key_opacity(self.scene_mut(), what, i, 1.0 - see / 100.0);
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
     fn moves_tab(&mut self, ui: &mut egui::Ui, what: &Selection) {
         let stage = self.stage_size();
         let length = self.scene().duration;
+        self.keyframes_section(ui, what);
         theme::section(ui, "Add a motion");
         let mut done = false;
         ui.horizontal(|ui| {

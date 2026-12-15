@@ -13,6 +13,7 @@ mod dialogs;
 mod edit;
 mod history;
 mod icons;
+mod layers;
 mod library;
 mod movie_import;
 mod panel;

@@ -1100,6 +1100,7 @@ pub(crate) fn blank_effect() -> EffectObject {
         start: 0.0,
         duration: 0.0,
         hidden: false,
+        locked: false,
         inside_camera: false,
     }
 }

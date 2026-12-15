@@ -31,6 +31,10 @@ the eyes.
 **Video editor**
 - The classic layout: tray on the left, stage in the middle, timeline below
 - Scenes, movement paths, enter and exit slides, camera shots, effects and speech bubbles
+- Keyframes for characters and props: move, grow, turn, flip and fade at chosen
+  moments, steadily, smoothly, speeding up, slowing down or with a jump
+- A Layers window to see what is in front, drag things in front of each other,
+  hide them from the video or lock them against the mouse
 - Backgrounds that move while you edit, with furniture you can drag around
 - Objects that snap into line with each other and with the screen, with guides
 - A timeline where every bar can be moved, made longer or cropped. Nothing plays

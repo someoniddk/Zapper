@@ -283,6 +283,8 @@ impl ZapperApp {
                             ("Ctrl+C / X / V", "Copy, cut, paste"),
                             ("Arrow keys", "Nudge the selected object (Shift for bigger steps)"),
                             ("Delete", "Remove the selected object"),
+                            ("K", "Keyframe: keep how the selected object looks now"),
+                            ("L", "Show or hide the Layers window"),
                             ("Esc", "Deselect, back to the tray"),
                             ("Ctrl+wheel", "Zoom the stage"),
                             ("Ctrl + drag", "Move an object without snapping"),

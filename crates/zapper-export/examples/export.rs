@@ -17,7 +17,7 @@ fn main() {
         .next()
         .unwrap_or_else(|| "/tmp/opencode/zapper_test.mp4".into());
     let store = AssetStore::require_default().expect("store");
-    let mut catalogs = CatalogCache::new(store.clone());
+    let catalogs = CatalogCache::new(store.clone());
     let catalog = catalogs.get(&theme).expect("catalog");
     let character = default_character(&catalog).expect("character");
 

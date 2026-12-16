@@ -10,6 +10,7 @@ pub mod effects;
 pub mod layers;
 pub mod library;
 pub mod stage;
+pub mod transitions;
 
 pub use draw::{draw_clip, draw_ops, draw_symbol, ops_bounds, Palette};
 pub use character::{

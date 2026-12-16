@@ -5,7 +5,8 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Vec2};
 use zapper_core::{
-    ActionCue, AssetEntry, AssetKind, CameraKey, Character, CharacterKind, MotionPoint, Scene,
+    ActionCue, AssetEntry, AssetKind, CameraKey, Character, CharacterKind, Edge, MotionPoint, Scene,
+    Transition, TransitionKind,
 };
 
 use crate::app::{bubble_kind_name, truncate, PanelTab, Selection, TrayTab, ZapperApp};
@@ -40,6 +41,18 @@ fn number(
 /// Something for a character's hand rather than the scene.
 pub(crate) fn holdable(entry: &AssetEntry) -> bool {
     entry.tags.iter().any(|t| t == "holdable")
+}
+
+/// Something a character wears on the head: a hat, glasses, a mask.
+pub(crate) fn wearable(entry: &AssetEntry) -> bool {
+    entry.tags.iter().any(|t| t == "wearable")
+}
+
+/// Where a character can have a prop.
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Hand,
+    Head,
 }
 
 /// How fast an animation plays, in percent of how it was drawn.
@@ -218,9 +231,8 @@ impl ZapperApp {
             Selection::Prop(id) => {
                 let asset = self.scene().props.iter().find(|p| p.id == *id);
                 let asset = asset.map(|p| p.asset_id.clone()).unwrap_or_default();
-                let catalog = self.catalog.clone();
-                let entry = catalog.props.iter().find(|p| p.id == asset);
-                entry.and_then(|e| self.clip_thumb(e, AssetKind::Prop))
+                let entry = self.find_entry(AssetKind::Prop, &asset);
+                entry.and_then(|e| self.clip_thumb(&e, AssetKind::Prop))
             }
             _ => None,
         };
@@ -302,7 +314,7 @@ impl ZapperApp {
             let gap = " ".repeat((side / 4.0) as usize);
             let menu = ui.menu_button(gap, |ui| {
                 ui.set_min_width(170.0);
-                let theme = self.catalog.id.clone();
+                let theme = self.shelf.id.clone();
                 let mine: Vec<Character> = self.library.of_theme(&theme).cloned().collect();
                 let kept = |c: &&Character| !mine.iter().any(|m| m.id == c.id);
                 let cast: Vec<Character> = self.project.cast.iter().filter(kept).cloned().collect();
@@ -339,9 +351,9 @@ impl ZapperApp {
         let rest = match character.kind {
             CharacterKind::Prebuilt => {
                 let id = character.prebuilt_id.as_deref().unwrap_or_default();
-                self.catalog.prebuilt(id).map(|p| p.default_action.clone())
+                self.catalog_of(&character).prebuilt(id).map(|p| p.default_action.clone())
             }
-            _ => self.catalog.bodyshape(&character.bodyshape).map(|b| b.default_action.clone()),
+            _ => self.catalog_of(&character).bodyshape(&character.bodyshape).map(|b| b.default_action.clone()),
         };
         let rest = rest.filter(|r| !r.is_empty()).unwrap_or_else(|| "stand".into());
         self.project.ensure_cast(character.clone());
@@ -365,7 +377,7 @@ impl ZapperApp {
 
     /// Id, name and group of everything a character can do.
     pub(crate) fn actions_of(&self, character: &Character) -> Vec<(String, String, String)> {
-        let catalog = &self.catalog;
+        let catalog = &self.catalog_of(character);
         if character.kind == CharacterKind::Prebuilt {
             let id = character.prebuilt_id.as_deref().unwrap_or_default();
             let found = catalog.prebuilt(id);
@@ -384,7 +396,7 @@ impl ZapperApp {
     }
 
     pub(crate) fn facials_of(&self, character: &Character) -> Vec<(String, String)> {
-        let catalog = &self.catalog;
+        let catalog = &self.catalog_of(character);
         if character.kind == CharacterKind::Prebuilt {
             let id = character.prebuilt_id.as_deref().unwrap_or_default();
             return catalog.prebuilt(id).map_or_else(Vec::new, |p| {
@@ -441,7 +453,7 @@ impl ZapperApp {
         let full = ui.available_rect_before_wrap();
         ui.advance_cursor_after_rect(full);
         let side = 104.0;
-        let (body, foot) = full.split_top_bottom_at_y(full.bottom() - 153.0);
+        let (body, foot) = full.split_top_bottom_at_y(full.bottom() - 188.0);
 
         // Groups on the left.
         let list = body.with_max_x(body.left() + side);
@@ -500,7 +512,7 @@ impl ZapperApp {
 
         // Expression and the list of changes during the scene.
         let left = foot.with_max_x(foot.left() + side);
-        for (i, text) in ["Expression", "Handheld", "Speed", "In this scene"].iter().enumerate() {
+        for (i, text) in ["Expression", "Handheld", "Headgear", "Speed", "In this scene"].iter().enumerate() {
             ui.painter().text(
                 left.left_top() + Vec2::new(8.0, 21.0 + 35.0 * i as f32),
                 egui::Align2::LEFT_CENTER,
@@ -514,7 +526,9 @@ impl ZapperApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
             ui.horizontal(|ui| self.expression_menu(ui, id, &character, &look, &cue));
             ui.add_space(2.0);
-            ui.horizontal(|ui| self.held_menu(ui, id, &character));
+            ui.horizontal(|ui| self.prop_menu(ui, id, &character, Spot::Hand));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| self.prop_menu(ui, id, &character, Spot::Head));
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let mut speed = cue.speed;
@@ -585,45 +599,64 @@ impl ZapperApp {
         }
     }
 
-    /// What the character has in their hand.
-    fn held_menu(&mut self, ui: &mut egui::Ui, id: &str, character: &Character) {
-        let catalog = self.catalog.clone();
-        let held = self.scene().actor(id).and_then(|a| a.held.clone());
-        let same = |p: &AssetEntry| held.as_ref().is_some_and(|h| *h == p.id);
-        let now = catalog.props.iter().find(|p| same(p));
-        if let Some(texture) = now.and_then(|p| self.clip_thumb(p, AssetKind::Prop)) {
+    /// What the character has in their hand, or wears on the head.
+    fn prop_menu(&mut self, ui: &mut egui::Ui, id: &str, character: &Character, spot: Spot) {
+        // The character's own theme offers its things. Their names here are
+        // the video's; the character keeps them the way its theme names them.
+        let own = self.catalog_of(character);
+        let catalog = self.view_of(&own);
+        let actor = self.scene().actor(id);
+        let now = actor.and_then(|a| if spot == Spot::Hand { a.held.clone() } else { a.worn.clone() });
+        let named = |app: &Self, p: &AssetEntry| app.rebase(&p.id, &own.id);
+        let same = |app: &Self, p: &AssetEntry| now.as_ref().is_some_and(|h| *h == named(app, p));
+        let entry = catalog.props.iter().find(|p| same(self, p)).cloned();
+        // Something from yet another theme, put on from the tray.
+        let entry = entry.or_else(|| now.as_deref().and_then(|n| self.find_entry(AssetKind::Prop, n)));
+        if let Some(texture) = entry.as_ref().and_then(|p| self.clip_thumb(p, AssetKind::Prop)) {
             ui.add(egui::Image::new((texture.id(), Vec2::splat(30.0))));
         }
-        let name = match (now, &held) {
+        let name = match (entry, &now) {
             (Some(p), _) => p.name.clone(),
             (None, Some(_)) => "From the movie".into(),
             _ => "Nothing".into(),
         };
-        let can = character.kind == CharacterKind::Modular;
+        // Hands are found in the drawings of the creator's characters only;
+        // every character has a head.
+        let can = match spot {
+            Spot::Hand => character.kind == CharacterKind::Modular,
+            Spot::Head => character.kind != CharacterKind::Imported,
+        };
+        let fits = |p: &&AssetEntry| if spot == Spot::Hand { holdable(p) } else { wearable(p) };
+        let offers: Vec<(String, String)> =
+            catalog.props.iter().filter(fits).map(|p| (p.name.clone(), named(self, p))).collect();
         let mut pick = None;
         ui.add_enabled_ui(can, |ui| {
-            let menu = egui::ComboBox::from_id_salt("held").selected_text(truncate(&name, 20)).width(150.0);
+            let salt = if spot == Spot::Hand { "held" } else { "worn" };
+            let menu = egui::ComboBox::from_id_salt(salt).selected_text(truncate(&name, 20)).width(150.0);
             menu.height(360.0).show_ui(ui, |ui| {
-                if ui.selectable_label(held.is_none(), "Nothing").clicked() {
+                if ui.selectable_label(now.is_none(), "Nothing").clicked() {
                     pick = Some(None);
                 }
-                for p in catalog.props.iter().filter(|p| holdable(p)) {
-                    if ui.selectable_label(same(p), &p.name).clicked() {
-                        pick = Some(Some(p.id.clone()));
+                for (name, prop) in &offers {
+                    if ui.selectable_label(now.as_ref() == Some(prop), name).clicked() {
+                        pick = Some(Some(prop.clone()));
                     }
                 }
             });
         });
-        if held.is_some() && icons::button(ui, Icon::Close, true, "Put it away").clicked() {
+        let tip = if spot == Spot::Hand { "Put it away" } else { "Take it off" };
+        if now.is_some() && icons::button(ui, Icon::Close, true, tip).clicked() {
             pick = Some(None);
         }
-        if held.is_some() && can && !self.holding(id) {
+        if spot == Spot::Hand && now.is_some() && can && !self.holding(id) {
             let text = RichText::new("Hidden").size(11.0).color(MUTED);
             let tip = "The artwork of this action has no place for something in the hand. It shows in other actions.";
             ui.add(egui::Label::new(text).truncate()).on_hover_text(tip);
         }
-        if let Some(prop) = pick {
-            self.hold(id, prop.as_deref());
+        match (pick, spot) {
+            (Some(prop), Spot::Hand) => self.hold(id, prop.as_deref()),
+            (Some(prop), Spot::Head) => self.wear(id, prop.as_deref()),
+            (None, _) => {}
         }
     }
 
@@ -633,6 +666,14 @@ impl ZapperApp {
         let scene = &self.project.scenes[self.scene_index];
         let drawn = scene.actor(id).and_then(|a| self.renderer.anatomy(&self.project, a, t));
         drawn.is_some_and(|a| a.parts.iter().any(|(k, _)| k == "GoProp"))
+    }
+
+    /// Put a prop on a character's head, or take it off.
+    pub(crate) fn wear(&mut self, id: &str, prop: Option<&str>) {
+        if let Some(a) = self.scene_mut().actor_mut(id) {
+            a.worn = prop.map(str::to_string);
+        }
+        self.mark_dirty();
     }
 
     /// Put a prop into a character's hand, or take it away.
@@ -883,6 +924,7 @@ impl ZapperApp {
         if done {
             self.seek(self.project.scene_start(self.scene_index));
         }
+        self.effects_section(ui, what);
         theme::section(ui, "Your enter / exit motions");
         let Some(Some(path)) = edit::motion_mut(self.scene_mut(), what) else {
             theme::muted(ui, "None yet. A motion can also start with the arrow button above.");
@@ -943,6 +985,48 @@ impl ZapperApp {
         }
         theme::muted(ui, "Drag the faded copy on the stage to choose where a motion ends.");
         self.timing_fields(ui, what, length);
+    }
+
+    /// Enter and exit effects, as in the original's ENTER/EXIT panel.
+    fn effects_section(&mut self, ui: &mut egui::Ui, what: &Selection) {
+        theme::section(ui, "Enter / exit effects");
+        let Some((enter, exit)) = edit::transitions_mut(self.scene_mut(), what) else { return };
+        let mut changed = false;
+        fields(ui, "transitions", |ui| {
+            for (name, end) in [("Enter effect", enter), ("Exit effect", exit)] {
+                ui.label(name);
+                let shown = end.map_or("None", |t| t.kind.name());
+                egui::ComboBox::from_id_salt(name).selected_text(shown).width(130.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(end.is_none(), "None").clicked() {
+                        changed |= end.take().is_some();
+                    }
+                    for kind in TransitionKind::ALL {
+                        let on = end.is_some_and(|t| t.kind == kind);
+                        if ui.selectable_label(on, kind.name()).clicked() && !on {
+                            // Keep the length and side already chosen.
+                            let kept = end.map_or(Transition::new(kind), |t| Transition { kind, ..t });
+                            *end = Some(kept);
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                let Some(t) = end.as_mut() else { continue };
+                changed |= number(ui, "    Length", &mut t.duration, 0.05, FRAME..=10.0, " s");
+                if t.kind == TransitionKind::Wipe {
+                    ui.label("    Side");
+                    egui::ComboBox::from_id_salt((name, "side")).selected_text(t.from.name()).show_ui(ui, |ui| {
+                        for edge in Edge::ALL {
+                            changed |= ui.selectable_value(&mut t.from, edge, edge.name()).changed();
+                        }
+                    });
+                    ui.end_row();
+                }
+            }
+        });
+        if changed {
+            self.mark_dirty();
+        }
     }
 
     fn timing_fields(&mut self, ui: &mut egui::Ui, what: &Selection, length: f32) {
@@ -1118,6 +1202,7 @@ impl ZapperApp {
         if changed {
             self.mark_dirty();
         }
+        self.effects_section(ui, &Selection::Bubble(id.to_string()));
     }
 
     fn effect_fields(&mut self, ui: &mut egui::Ui, id: &str) {
@@ -1209,13 +1294,8 @@ impl ZapperApp {
         theme::section(ui, "Background");
         let background = self.scene().background.clone();
         if let Some(bg) = &background {
-            let catalog = self.catalog.clone();
-            let entry = catalog
-                .composites
-                .iter()
-                .chain(&catalog.backgrounds)
-                .find(|e| e.id == bg.asset_id);
-            if let Some(texture) = entry.and_then(|e| self.background_thumb(e)) {
+            let entry = self.find_entry(AssetKind::Background, &bg.asset_id);
+            if let Some(texture) = entry.and_then(|e| self.background_thumb(&e)) {
                 let size = texture.size_vec2();
                 ui.add(egui::Image::new((texture.id(), size * (180.0 / size.x))));
             }

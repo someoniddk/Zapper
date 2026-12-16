@@ -20,7 +20,7 @@ fn main() {
     let no_bubble = std::env::args().any(|a| a == "nobubble");
 
     let store = AssetStore::require_default().expect("asset store");
-    let mut catalogs = CatalogCache::new(store.clone());
+    let catalogs = CatalogCache::new(store.clone());
     let catalog = catalogs.get(&theme).expect("theme catalog");
     let character = if use_prebuilt {
         let p = catalog.prebuilt.first().expect("prebuilt character");

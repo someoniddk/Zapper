@@ -1,5 +1,6 @@
 //! The Zapper desktop editor shell.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, TextureHandle,
 use zapper_assets::catalog::{default_character, CatalogCache};
 use zapper_assets::store::AssetStore;
 use zapper_core::{
-    format_time, Actor, AssetEntry, Bubble, BubbleKind, Character, CharacterKind, EffectObject,
+    format_time, Actor, AssetEntry, AssetKind, Bubble, BubbleKind, Character, CharacterKind, EffectObject,
     Project, PropObject, Scene, SceneBackground, ScriptedEffect, SoundClip, ThemeCatalog,
 };
 use zapper_export::{export_project, ExportOptions};
@@ -55,7 +56,6 @@ pub(crate) enum Selection {
 #[derive(Clone, Debug)]
 pub(crate) enum Pending {
     New,
-    Theme(String),
     Open(PathBuf),
     Import(PathBuf),
     Quit,
@@ -109,7 +109,14 @@ pub(crate) enum ExportMessage {
 pub struct ZapperApp {
     pub(crate) store: AssetStore,
     pub(crate) catalogs: CatalogCache,
+    /// The theme of the video.
     pub(crate) catalog: Arc<ThemeCatalog>,
+    /// The theme the tray shows, which can be another: a video mixes themes.
+    /// Its backgrounds, props, sounds and effects are named the way the video
+    /// names them (see [`shelf_view`]).
+    pub(crate) shelf: Arc<ThemeCatalog>,
+    /// Other themes as the video names their things, made when first needed.
+    views: HashMap<String, Arc<ThemeCatalog>>,
     pub(crate) renderer: StageRenderer,
     pub(crate) project: Project,
     pub(crate) scene_index: usize,
@@ -210,7 +217,7 @@ impl ZapperApp {
             Ok(s) => (s, None),
             Err(e) => (dummy_store(), Some(e.to_string())),
         };
-        let mut catalogs = CatalogCache::new(store.clone());
+        let catalogs = CatalogCache::new(store.clone());
         let theme_id = wanted
             .filter(|t| catalogs.summary(t).is_some())
             .or_else(|| {
@@ -240,6 +247,8 @@ impl ZapperApp {
         Self {
             store,
             catalogs,
+            shelf: catalog.clone(),
+            views: HashMap::new(),
             catalog,
             renderer,
             project,
@@ -375,6 +384,8 @@ impl ZapperApp {
             self.thumbs.clear();
         }
         self.catalog = catalog.clone();
+        self.shelf = catalog.clone();
+        self.views.clear();
         self.project = project;
         if self.project.scenes.is_empty() {
             self.project.scenes.push(Scene::default());
@@ -413,11 +424,11 @@ impl ZapperApp {
     pub(crate) fn run_pending(&mut self, action: Pending, ctx: &egui::Context) {
         match action {
             Pending::New => {
-                let catalog = self.catalog.clone();
+                // In the theme the tray shows, as the original made new videos.
+                let catalog = self.catalogs.get(&self.shelf.id).unwrap_or_else(|_| self.catalog.clone());
                 self.activate(new_project(&catalog), catalog, None);
                 self.set_status("New video created.");
             }
-            Pending::Theme(id) => self.load_theme(&id),
             Pending::Open(path) => self.load_project(&path),
             Pending::Import(path) => self.import_ui.start(path, ctx),
             Pending::Quit => {
@@ -425,6 +436,82 @@ impl ZapperApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+    }
+
+    /// Show another theme in the tray. What it adds joins the same video.
+    pub(crate) fn show_theme(&mut self, theme_id: &str) {
+        match self.catalogs.get(theme_id) {
+            Ok(catalog) => {
+                self.shelf = self.view_of(&catalog);
+                self.search.clear();
+                if self.mode == Mode::Creator {
+                    self.creator = CreatorState::new(&self.shelf, &self.store);
+                }
+                self.set_status(format!("Showing the {} theme.", catalog.name));
+            }
+            Err(e) => self.set_status(format!("Could not load theme '{theme_id}': {e}")),
+        }
+    }
+
+    /// A prop as the video names it, named the way theme `to` does: its own
+    /// files plainly, any other theme's as `theme.file`.
+    pub(crate) fn rebase(&self, id: &str, to: &str) -> String {
+        let home = self.catalog.id.as_str();
+        let qualified = id.split_once('.').filter(|(t, rest)| rest.contains('.') && self.store.theme_dir(t).is_dir());
+        if let Some((theme, rest)) = qualified {
+            return if theme == to { rest.to_string() } else { id.to_string() };
+        }
+        if home == to {
+            return id.to_string();
+        }
+        let common = self.store.theme_dir("common");
+        let found = self.store.resolve_theme_asset(home, AssetKind::Prop, id);
+        let from = if found.is_some_and(|p| p.starts_with(&common)) { "common" } else { home };
+        format!("{from}.{id}")
+    }
+
+    /// A theme with its things named the way the video names them.
+    pub(crate) fn view_of(&mut self, catalog: &Arc<ThemeCatalog>) -> Arc<ThemeCatalog> {
+        if catalog.id == self.catalog.id {
+            return self.catalog.clone();
+        }
+        let (store, home) = (&self.store, &self.catalog.id);
+        let view = self.views.entry(catalog.id.clone());
+        view.or_insert_with(|| Arc::new(shelf_view(store, catalog, home))).clone()
+    }
+
+    /// The theme a character comes from, or the video's.
+    pub(crate) fn catalog_of(&self, character: &Character) -> Arc<ThemeCatalog> {
+        self.renderer.catalog_for(character)
+    }
+
+    /// An item of the video's theme, or of another named `theme.file`, with
+    /// its id as the video uses it.
+    pub(crate) fn find_entry(&self, kind: AssetKind, id: &str) -> Option<AssetEntry> {
+        let list = |c: &ThemeCatalog| -> Vec<AssetEntry> {
+            match kind {
+                AssetKind::Background => c.composites.iter().chain(&c.backgrounds).cloned().collect(),
+                AssetKind::Prop => c.props.clone(),
+                AssetKind::Sound => c.sounds.clone(),
+                AssetKind::Effect => c.effects.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let same = |e: &AssetEntry, id: &str| e.id == id || (!e.file.is_empty() && e.file == id);
+        if let Some(e) = list(&self.catalog).into_iter().find(|e| same(e, id)) {
+            return Some(e);
+        }
+        let (theme, rest) = id.split_once('.')?;
+        if !self.store.theme_dir(theme).is_dir() {
+            return None;
+        }
+        let other = self.catalogs.get(theme).ok()?;
+        let mut e = list(&other).into_iter().find(|e| same(e, rest))?;
+        e.id = id.to_string();
+        if !e.file.is_empty() {
+            e.file = format!("{theme}.{}", e.file);
+        }
+        Some(e)
     }
 
     pub(crate) fn load_theme(&mut self, theme_id: &str) {
@@ -503,12 +590,25 @@ impl ZapperApp {
             TrayItem::Background(entry) => self.set_background(&entry),
             TrayItem::Character(character) => self.add_character(*character),
             TrayItem::Prop(entry) => {
-                // Dropped on a character, it goes into their hand.
+                // Dropped on a character, it goes into their hand or on their
+                // head.
                 let on = at.map(|(x, y)| self.hit_test(x, y));
-                if let Some(Selection::Actor(id)) = on.filter(|_| crate::panel::holdable(&entry)) {
-                    self.hold(&id, Some(&entry.id));
-                    self.selected = Selection::Actor(id);
-                    return;
+                if let Some(Selection::Actor(id)) = on {
+                    let character = self.scene().actor(&id).and_then(|a| self.project.character(&a.character_id)).cloned();
+                    let kind = character.as_ref().map(|c| c.kind);
+                    // What a character has is named the way its own theme names it.
+                    let theme = character.map_or_else(|| self.catalog.id.clone(), |c| self.catalog_of(&c).id.clone());
+                    let own = self.rebase(&entry.id, &theme);
+                    if crate::panel::holdable(&entry) {
+                        self.hold(&id, Some(&own));
+                        self.selected = Selection::Actor(id);
+                        return;
+                    }
+                    if crate::panel::wearable(&entry) && kind.is_some_and(|k| k != zapper_core::CharacterKind::Imported) {
+                        self.wear(&id, Some(&own));
+                        self.selected = Selection::Actor(id);
+                        return;
+                    }
                 }
                 self.add_prop(&entry);
             }
@@ -541,12 +641,17 @@ impl ZapperApp {
         let layer = self.scene().next_layer();
         self.project.ensure_cast(character.clone());
         let mut actor = Actor::new(&character, layer);
-        if character.kind == CharacterKind::Prebuilt {
-            let id = character.prebuilt_id.as_deref().unwrap_or_default();
-            let rest = self.catalog.prebuilt(id).map(|p| p.default_action.clone());
-            if let Some(rest) = rest.filter(|r| !r.is_empty()) {
-                actor.cues[0].action_id = rest;
+        // They start in their own theme's standing.
+        let catalog = self.catalog_of(&character);
+        let rest = match character.kind {
+            CharacterKind::Prebuilt => {
+                let id = character.prebuilt_id.as_deref().unwrap_or_default();
+                catalog.prebuilt(id).map(|p| p.default_action.clone())
             }
+            _ => catalog.bodyshape(&character.bodyshape).map(|b| b.default_action.clone()),
+        };
+        if let Some(rest) = rest.filter(|r| !r.is_empty()) {
+            actor.cues[0].action_id = rest;
         }
         let (w, h) = self.stage_size();
         (actor.x, actor.y) = (w * 0.5, h * 0.9);
@@ -766,7 +871,7 @@ impl ZapperApp {
     pub(crate) fn add_scene(&mut self, after: usize, kind: AddScene) {
         let last = &self.project.scenes[after.min(self.project.scenes.len() - 1)];
         let scene = match kind {
-            AddScene::Continue => edit::continued(last, &self.project, &self.catalog),
+            AddScene::Continue => edit::continued(last, &self.project, &|c| self.catalog_of(c)),
             AddScene::Copy => edit::duplicate(last),
             AddScene::Blank => Scene {
                 duration: NEW_SCENE,
@@ -828,14 +933,17 @@ impl ZapperApp {
     // -- Characters --------------------------------------------------------
 
     pub(crate) fn new_character(&mut self) {
-        self.creator = CreatorState::new(&self.catalog, &self.store);
+        self.creator = CreatorState::new(&self.shelf, &self.store);
         self.mode = Mode::Creator;
         self.playing = false;
     }
 
     pub(crate) fn edit_character(&mut self, character: Character) {
+        if character.theme_id != self.shelf.id && self.store.theme_dir(&character.theme_id).is_dir() {
+            self.show_theme(&character.theme_id);
+        }
         self.new_character();
-        self.creator.open(character, &self.catalog);
+        self.creator.open(character, &self.shelf);
     }
 
     /// Put a character in the library, where every video can use it.
@@ -1407,7 +1515,8 @@ pub(crate) fn new_project(catalog: &ThemeCatalog) -> Project {
     };
     let mut scene = Scene {
         name: "Scene 1".into(),
-        duration: 8.0,
+        // Like the original Studio: a new video starts with 60 frames.
+        duration: crate::edit::NEW_SCENE,
         ..Default::default()
     };
     // A theme usually marks one of its furnished backgrounds as the default.
@@ -1426,6 +1535,44 @@ pub(crate) fn new_project(catalog: &ThemeCatalog) -> Project {
     scene.set_background(bg_entry.map(background_of), project.height);
     project.scenes = vec![scene];
     project
+}
+
+/// A theme as the tray of a video of another theme shows it: its own
+/// backgrounds, props, sounds and effects named `theme.file`, and those it
+/// shares from `common` named `common.file`, so the video finds them.
+/// Characters keep their theme in themselves. At home nothing changes.
+pub(crate) fn shelf_view(store: &AssetStore, catalog: &ThemeCatalog, home: &str) -> ThemeCatalog {
+    let mut view = catalog.clone();
+    if catalog.id == home {
+        return view;
+    }
+    let common = store.theme_dir("common");
+    let theme = catalog.id.clone();
+    let name = |e: &mut AssetEntry, kind: AssetKind| {
+        let found = (!e.file.is_empty()).then(|| store.resolve_theme_asset(&theme, kind, &e.file)).flatten();
+        let from = if found.is_some_and(|p| p.starts_with(&common)) { "common" } else { theme.as_str() };
+        e.id = format!("{from}.{}", e.id);
+        if !e.file.is_empty() {
+            e.file = format!("{from}.{}", e.file);
+        }
+    };
+    for e in view.backgrounds.iter_mut() {
+        name(e, AssetKind::Background);
+    }
+    for e in view.composites.iter_mut() {
+        e.id = format!("{theme}.{}", e.id);
+    }
+    for e in view.props.iter_mut() {
+        name(e, AssetKind::Prop);
+    }
+    for e in view.sounds.iter_mut() {
+        name(e, AssetKind::Sound);
+    }
+    // Scripted effects are code, the same in every theme.
+    for e in view.effects.iter_mut().filter(|e| ScriptedEffect::from_id(&e.id).is_none()) {
+        name(e, AssetKind::Effect);
+    }
+    view
 }
 
 fn background_of(entry: &AssetEntry) -> SceneBackground {

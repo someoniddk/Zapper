@@ -75,7 +75,65 @@ preview and the exported video are the same.
   within 6 points on the screen. **Ctrl** moves freely.
 - A prop in the hand follows the hand spot of the action, at the size and angle the
   artwork gives it. Actions without such a spot do not show it.
+- A new video starts with one scene of 60 frames (2.5 seconds), like the original
+  (`SCENE_FRAME_DEFAULT`). Added scenes are as long.
 - **Add scene** starts with everybody where the last scene left them.
+
+## Headgear
+
+- A character wears at most one prop marked `wearable` in its theme; a new one
+  replaces the old. Dropping one from the tray on a character puts it on; the
+  Headgear menu under the actions does the same and takes it off.
+- The rules are those of the original player (`setWearForCharObj`) and Studio
+  (`AssetViewHeadWearController`): the prop goes into the head's container, after
+  the face and hair, so it turns with the head. It keeps one size however large
+  the head or body is drawn: `scale = 1 / |scale of the head in the character|`.
+  Inside it, the part named `theTop` gets `y` = the top of the head
+  (`defaultHead.getBounds(head).y`, or of the expression that replaces it). A
+  `theBottom` part stays where it is drawn, at the neck.
+- Because that top is measured in the head's own units, a character whose head
+  is drawn much smaller than its file (Cliff in Street, at 0.31) gets the hat
+  well above the head, as in the original. Items made for a theme fit its
+  characters: Willie's cowboy hat, Akon's shades, Domo's chef hat.
+- Old movies keep a worn prop as `<wear><file>…</file></wear>` inside `<char>`.
+- Things worn or held come from any theme. What a character has is named the way
+  its own theme names it: its theme's files plainly, others as `theme.file`.
+  Items are made for their own theme's heads, so a Comedy World hat is big on an
+  Anime character, as it would be in the original.
+
+## Mixing themes
+
+- The theme menu at the top chooses what the tray shows; the video keeps its
+  theme, which only decides what a new video starts with. "New video" uses the
+  theme shown. This is how the original Studio's theme selector worked
+  (`ThumbTray.switchTheme`).
+- Backgrounds, props, sounds and effects of another theme are named
+  `theme.file` in the video, like the original's movie files did; the ones a
+  theme shares from `common` are named `common.file`. Scripted effects are code
+  and have no theme.
+- A character keeps its theme (`Character.theme_id`) and is drawn with that
+  theme's actions, expressions and art, and offered its actions in the panel.
+  One whose theme is missing, or does not know it, is looked for in the video's
+  theme, as before. Old movies with ready-made characters of other themes now
+  show them.
+
+## Enter and exit effects
+
+- Characters, props and bubbles can have an enter and an exit effect, as in the
+  original's ENTER/EXIT panel (`AssetTransition`). The kinds are the classic
+  Flash transitions (`fl.transitions`) the original used for characters and
+  props: Fade, Wipe (from a side), Iris (a square), Iris circle, Blinds (10
+  strips), Pixel dissolve (10 by 10 squares), Blur and Photo (a flash).
+- An effect lasts a second by default (the original's 24 frames). The enter
+  effect starts when the thing appears; the exit effect ends when it goes. If
+  both would run at once, the one showing less counts.
+- The effect applies to the whole thing as drawn, inside the box around it.
+- While a scene is edited everything is seen whole, so it can be picked; the
+  effects play in playback, the preview and the video.
+- Somebody carried into a continued scene is already there: the copy has no
+  effects.
+- Not here: the hand-drawn and hand-slide effects, which need the original's
+  hand artwork, the Business-theme text effects, and transitions between scenes.
 
 ## Keyframes and layers
 

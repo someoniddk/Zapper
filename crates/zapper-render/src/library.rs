@@ -61,6 +61,8 @@ pub struct Performance<'a> {
     pub speaking: bool,
     /// A prop in their hand.
     pub held: Option<&'a str>,
+    /// A prop worn on the head.
+    pub worn: Option<&'a str>,
 }
 
 /// The first of these files that can be read. Some files of the classic store
@@ -123,6 +125,8 @@ pub fn load_character_assets(
     if let Some(clip) = held.and_then(|p| cache.load_animated(&p).ok()) {
         out.body.insert("GoProp".into(), clip);
     }
+    let headgear = doing.worn.and_then(|id| store.resolve_theme_asset(&catalog.id, AssetKind::Prop, id));
+    out.wear = headgear.and_then(|p| cache.load_animated(&p).ok());
 
     let mut head: Vec<(usize, HeadPart)> = Vec::new();
     for (category, part) in &worn {

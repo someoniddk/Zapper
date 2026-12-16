@@ -115,6 +115,23 @@ impl Editor {
         shown.shapes.iter().rev().find_map(|s| look(&s.shape, text))
     }
 
+    /// The middle of every piece of text that says exactly this.
+    fn find_all_text(&mut self, text: &str) -> Vec<Pos2> {
+        fn look(shape: &egui::Shape, text: &str, out: &mut Vec<Pos2>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| look(s, text, out)),
+                egui::Shape::Text(t) if t.galley.text() == text => out.push(t.visual_bounding_rect().center()),
+                _ => {}
+            }
+        }
+        let input = self.input(vec![]);
+        let app = &mut self.app;
+        let shown = self.ctx.run(input, |ctx| app.frame(ctx));
+        let mut out = Vec::new();
+        shown.shapes.iter().for_each(|s| look(&s.shape, text, &mut out));
+        out
+    }
+
     /// Put the first character of the theme into the scene.
     fn put_character(&mut self) -> Option<String> {
         let catalog = self.app.catalog.clone();
@@ -1295,4 +1312,243 @@ fn closing_layers_mid_drag_forgets_the_drag() {
     e.app.prefs.show_layers = true;
     (0..3).for_each(|_| e.step(vec![]));
     assert_eq!(edit::layer_list(e.app.scene())[..2], [prop, actor], "an old drag came back");
+}
+
+/// The original Studio starts every new video with a scene of 60 frames.
+#[test]
+fn a_new_video_starts_with_a_scene_of_two_and_a_half_seconds() {
+    let Some(e) = Editor::new() else { return };
+    assert_eq!(e.app.project.scenes.len(), 1);
+    assert!((e.app.project.scenes[0].duration - 2.5).abs() < 1e-6, "{}", e.app.project.scenes[0].duration);
+    assert_eq!(crate::edit::NEW_SCENE, 2.5);
+}
+
+/// Hats and glasses dropped on a character go on their head, as in the
+/// original, and stay through saving, swapping and undo.
+#[test]
+fn characters_wear_headgear_dropped_on_them() {
+    let Some(mut e) = Editor::new() else { return };
+    let Some(id) = e.put_character() else { return };
+    let catalog = e.app.catalog.clone();
+    let Some(crown) = catalog.props.iter().find(|p| crate::panel::wearable(p)) else { return };
+    e.app.history.commit(&e.app.project);
+    let frame = |e: &mut Editor| {
+        let p = e.app.project.clone();
+        e.app.renderer.render_project(&p, 0.0, 550, 360)
+    };
+    let bare = frame(&mut e);
+    let what = Selection::Actor(id.clone());
+    let middle = crate::snap::around(&e.app.corners(&what, 0.0).unwrap()).center();
+    let props = e.app.scene().props.len();
+    e.app.add_item(TrayItem::Prop(crown.clone()), Some((middle.x, middle.y)));
+    assert_eq!(e.app.scene().actor(&id).unwrap().worn.as_deref(), Some(crown.id.as_str()));
+    assert_eq!(e.app.scene().props.len(), props, "it did not land in the scene as well");
+    assert_eq!(e.app.selected, what);
+    let worn = frame(&mut e);
+    let changed = bare.pixels().iter().zip(worn.pixels()).filter(|(a, b)| a != b).count();
+    assert!(changed > 30, "it is seen: {changed}");
+
+    let saved = serde_json::to_string(&e.app.project).unwrap();
+    let back: zapper_core::Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.scenes[0].actor(&id).unwrap().worn.as_deref(), Some(crown.id.as_str()));
+
+    e.app.history.commit(&e.app.project);
+    let shape = catalog.bodyshapes.last().unwrap();
+    e.app.swap_character(&id, Character::from_bodyshape(&catalog, shape, "other", "Other"));
+    assert_eq!(e.app.scene().actor(&id).unwrap().worn.as_deref(), Some(crown.id.as_str()));
+    e.app.history.commit(&e.app.project);
+    // Undo takes back the swap, then the hat.
+    e.key(Key::Z, Modifiers::COMMAND);
+    e.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(e.app.scene().actor(&id).unwrap().worn, None);
+
+    // Dropped away from everybody, it is an ordinary prop.
+    e.app.add_item(TrayItem::Prop(crown.clone()), Some((5.0, 5.0)));
+    assert_eq!(e.app.scene().props.len(), props + 1);
+    assert_eq!(e.app.scene().actor(&id).unwrap().worn, None);
+}
+
+/// The Headgear menu of the ACTIONS tab puts things on and takes them off.
+#[test]
+fn the_headgear_menu_puts_on_and_takes_off() {
+    let Some(mut e) = Editor::new() else { return };
+    let Some(id) = e.put_character() else { return };
+    let catalog = e.app.catalog.clone();
+    let Some(hat) = catalog.props.iter().find(|p| crate::panel::wearable(p)) else { return };
+    e.app.selected = Selection::Actor(id.clone());
+    e.app.panel_tab = PanelTab::Actions;
+    (0..3).for_each(|_| e.step(vec![]));
+    assert!(e.find_text("Headgear").is_some(), "the row is labelled");
+    // The lower of the two menus showing "Nothing" is the one for the head.
+    let menus = e.find_all_text("Nothing");
+    assert_eq!(menus.len(), 2, "one for the hand, one for the head");
+    let head = menus.iter().copied().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    e.click(head);
+    let item = e.find_text(&hat.name).expect("the hat is offered");
+    e.click(item);
+    assert_eq!(e.app.scene().actor(&id).unwrap().worn.as_deref(), Some(hat.id.as_str()));
+    assert_eq!(e.app.scene().actor(&id).unwrap().held, None, "the hand is empty still");
+    (0..2).for_each(|_| e.step(vec![]));
+    let menu = e.find_text(&crate::app::truncate(&hat.name, 20)).expect("the menu shows the hat");
+    let hand = e.find_all_text("Nothing");
+    assert_eq!(hand.len(), 1, "only the hand's menu says Nothing now");
+    e.click(menu);
+    let nothing = e.find_all_text("Nothing").into_iter().find(|p| *p != hand[0]).expect("Nothing is offered");
+    e.click(nothing);
+    assert_eq!(e.app.scene().actor(&id).unwrap().worn, None);
+}
+
+/// The theme menu changes what the tray shows. The video stays, and can have
+/// things from many themes, like in the original.
+#[test]
+fn the_theme_menu_shows_another_theme_in_the_same_video() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.load_theme("custom");
+    (0..2).for_each(|_| e.step(vec![]));
+    let before = e.app.project.clone();
+    let menu = e.find_text("Comedy World").expect("the theme menu");
+    e.click(menu);
+    let anime = e.app.catalogs.summary("anime").map(|s| s.name.clone()).expect("anime is installed");
+    let item = e.find_all_text(&anime).into_iter().last().expect("Anime is offered");
+    e.click(item);
+    (0..2).for_each(|_| e.step(vec![]));
+    assert_eq!(e.app.shelf.id, "anime", "the tray shows anime");
+    assert_eq!(e.app.catalog.id, "custom", "the video keeps its theme");
+    assert_eq!(e.app.project.id, before.id, "no new video");
+    let json = |p: &zapper_core::Project| serde_json::to_string(&p.scenes).unwrap();
+    assert_eq!(json(&e.app.project), json(&before), "nothing in the video changed");
+    assert!(e.find_text(&anime).is_some(), "the menu names the theme shown");
+}
+
+/// Characters, props and backgrounds from another theme go into the video,
+/// are saved with their theme and are drawn.
+#[test]
+fn things_from_another_theme_join_the_video() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.load_theme("custom");
+    e.app.show_theme("anime");
+    let shelf = e.app.shelf.clone();
+    let shape = shelf.bodyshapes.first().expect("anime has characters");
+    let character = Character::from_bodyshape(&shelf, shape, "anime_one", "Anime one");
+    e.app.add_item(TrayItem::Character(Box::new(character)), None);
+    let actor = e.app.scene().actors.last().unwrap().clone();
+    let cast = e.app.project.character(&actor.character_id).unwrap().clone();
+    assert_eq!(cast.theme_id, "anime");
+    // Its own actions are offered, and it starts in its own standing.
+    let actions = e.app.actions_of(&cast);
+    assert!(actions.iter().any(|a| a.0 == shape.default_action), "anime actions");
+    assert_eq!(actor.cues[0].action_id, shape.default_action);
+
+    let prop = shelf.props.iter().find(|p| p.tags.is_empty() && p.id.starts_with("anime.")).unwrap().clone();
+    assert!(prop.id.starts_with("anime."), "a prop from another theme is named with it: {}", prop.id);
+    e.app.add_item(TrayItem::Prop(prop.clone()), None);
+    assert_eq!(e.app.scene().props.last().unwrap().asset_id, prop.id);
+    // Shared ones are named `common.file`.
+    assert!(shelf.backgrounds.iter().all(|b| b.id.starts_with("anime.") || b.id.starts_with("common.")));
+    let bg = shelf.composites.first().unwrap().clone();
+    e.app.add_item(TrayItem::Background(bg), None);
+    let asset = e.app.scene().background.as_ref().unwrap().asset_id.clone();
+    assert!(asset.starts_with("anime."), "{asset}");
+
+    // Saved and opened again, it looks the same.
+    let saved = serde_json::to_string(&e.app.project).unwrap();
+    let back: zapper_core::Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.theme_id, "custom");
+    let picture = |e: &mut Editor, p: &zapper_core::Project| e.app.renderer.render_project(p, 0.0, 550, 360);
+    // The first picture is drawn straight from the files, later ones from
+    // what is kept: compare those.
+    let current = e.app.project.clone();
+    picture(&mut e, &current);
+    let now = picture(&mut e, &current);
+    let again = picture(&mut e, &back);
+    assert!(now.data() == again.data());
+    let mut bare = back.clone();
+    bare.scenes[0].actors.retain(|a| a.id != actor.id);
+    let without = picture(&mut e, &bare);
+    assert!(now.data() != without.data(), "the anime character is drawn");
+}
+
+/// A hat of one theme can go on a character of another.
+#[test]
+fn headgear_from_another_theme_fits_any_character() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.load_theme("custom");
+    let Some(id) = e.put_character() else { return };
+    e.app.show_theme("domo");
+    let Some(hat) = e.app.shelf.props.iter().find(|p| crate::panel::wearable(p)).cloned() else { return };
+    let what = Selection::Actor(id.clone());
+    let middle = crate::snap::around(&e.app.corners(&what, 0.0).unwrap()).center();
+    e.app.add_item(TrayItem::Prop(hat.clone()), Some((middle.x, middle.y)));
+    let worn = e.app.scene().actor(&id).unwrap().worn.clone().expect("worn");
+    assert!(worn.starts_with("domo."), "{worn}");
+    // The menu names it, though it is not of the character's theme.
+    e.app.selected = what;
+    e.app.panel_tab = PanelTab::Actions;
+    (0..3).for_each(|_| e.step(vec![]));
+    assert!(e.find_text(&crate::app::truncate(&hat.name, 20)).is_some(), "the headgear menu shows {}", hat.name);
+}
+
+/// A new video is made in the theme the tray shows.
+#[test]
+fn a_new_video_uses_the_theme_shown() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.load_theme("custom");
+    e.app.show_theme("anime");
+    e.app.run_pending(Pending::New, &e.ctx.clone());
+    assert_eq!(e.app.project.theme_id, "anime");
+    assert_eq!(e.app.catalog.id, "anime");
+    assert_eq!(e.app.shelf.id, "anime");
+    let props = &e.app.shelf.props;
+    assert!(props.iter().all(|p| !p.id.starts_with("anime.")), "at home, names are plain");
+}
+
+
+/// Somebody from another theme who walks at the end of a scene stands in
+/// the next, in their own theme's standing.
+#[test]
+fn a_walker_from_another_theme_stands_in_the_next_scene() {
+    let Some(mut e) = Editor::new() else { return };
+    e.app.load_theme("custom");
+    e.app.show_theme("anime");
+    let shelf = e.app.shelf.clone();
+    let shape = shelf.bodyshapes.first().unwrap().clone();
+    let Some(walk) = shelf.actions_for(Some(&shape.id)).into_iter().find(|a| a.is_motion) else { return };
+    let character = Character::from_bodyshape(&shelf, &shape, "walker", "Walker");
+    e.app.add_item(TrayItem::Character(Box::new(character)), None);
+    let id = e.app.scene().actors.last().unwrap().id.clone();
+    e.app.scene_mut().actor_mut(&id).unwrap().cues[0].action_id = walk.id.clone();
+    e.app.add_scene(0, AddScene::Continue);
+    let next = &e.app.project.scenes[1];
+    let rest = &next.actors.iter().find(|a| a.id == id).unwrap().cues[0].action_id;
+    assert_eq!(*rest, shape.default_action);
+}
+
+/// The ENTER/EXIT tab gives a character an enter or exit effect.
+#[test]
+fn enter_and_exit_effects_are_chosen_in_the_panel() {
+    use zapper_core::TransitionKind;
+    let Some(mut e) = Editor::new() else { return };
+    let Some(id) = e.put_character() else { return };
+    e.app.selected = Selection::Actor(id.clone());
+    e.app.panel_tab = PanelTab::Moves;
+    (0..3).for_each(|_| e.step(vec![]));
+    assert!(e.find_text("Enter effect").is_some() && e.find_text("Exit effect").is_some());
+    let menus = e.find_all_text("None");
+    assert_eq!(menus.len(), 2, "one menu for entering, one for leaving");
+    let enter = menus.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    e.click(enter);
+    let item = e.find_text("Iris circle").expect("the kinds are offered");
+    e.click(item);
+    let actor = e.app.scene().actor(&id).unwrap().clone();
+    assert_eq!(actor.enter.map(|t| (t.kind, t.duration)), Some((TransitionKind::IrisCircle, 1.0)));
+    assert_eq!(actor.exit, None);
+    (0..2).for_each(|_| e.step(vec![]));
+    assert!(e.find_text("Iris circle").is_some(), "the menu names it");
+
+    // Saved with the video, and undone.
+    let saved = serde_json::to_string(&e.app.project).unwrap();
+    assert!(saved.contains("iris_circle"));
+    e.app.history.commit(&e.app.project);
+    e.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(e.app.scene().actor(&id).unwrap().enter, None);
 }

@@ -1243,6 +1243,14 @@ pub struct Actor {
     /// Id of a prop they have in their hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Id of a prop they wear on the head: a hat, glasses, a mask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worn: Option<String>,
+    /// How it appears, and how it goes away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Transition>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1280,6 +1288,9 @@ impl Actor {
             motion: None,
             look_at_camera: false,
             held: None,
+            worn: None,
+            enter: None,
+            exit: None,
         }
     }
 
@@ -1512,6 +1523,11 @@ pub struct PropObject {
     /// How fast its animation plays; 1 is as drawn.
     #[serde(default = "default_one", skip_serializing_if = "is_one")]
     pub speed: f32,
+    /// How it appears, and how it goes away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Transition>,
 }
 
 impl PropObject {
@@ -1536,6 +1552,8 @@ impl PropObject {
             motion: None,
             attached: false,
             speed: 1.0,
+            enter: None,
+            exit: None,
         }
     }
 
@@ -1668,6 +1686,11 @@ pub struct Bubble {
     /// Cannot be picked or dragged on the stage.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// How it appears, and how it goes away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Transition>,
 }
 
 impl Default for Bubble {
@@ -1691,6 +1714,8 @@ impl Default for Bubble {
             layer: 100,
             hidden: false,
             locked: false,
+            enter: None,
+            exit: None,
         }
     }
 }
@@ -1915,6 +1940,109 @@ pub fn format_time(t: f32) -> String {
     format!("{m}:{s:05.2}")
 }
 
+/// An enter or exit effect, like the original video maker's: the classic
+/// Flash transitions (`fl.transitions`) the player used for them.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    /// Seconds. The original's default was 24 frames.
+    #[serde(default = "default_one")]
+    pub duration: f32,
+    /// Where a wipe starts.
+    #[serde(default)]
+    pub from: Edge,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Fade,
+    Wipe,
+    /// A square opening from the middle.
+    Iris,
+    IrisCircle,
+    Blinds,
+    PixelDissolve,
+    Blur,
+    /// A flash of light, like a photograph.
+    Photo,
+}
+
+impl TransitionKind {
+    pub const ALL: [TransitionKind; 8] = [
+        TransitionKind::Fade,
+        TransitionKind::Wipe,
+        TransitionKind::Iris,
+        TransitionKind::IrisCircle,
+        TransitionKind::Blinds,
+        TransitionKind::PixelDissolve,
+        TransitionKind::Blur,
+        TransitionKind::Photo,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TransitionKind::Fade => "Fade",
+            TransitionKind::Wipe => "Wipe",
+            TransitionKind::Iris => "Iris",
+            TransitionKind::IrisCircle => "Iris circle",
+            TransitionKind::Blinds => "Blinds",
+            TransitionKind::PixelDissolve => "Pixel dissolve",
+            TransitionKind::Blur => "Blur",
+            TransitionKind::Photo => "Photo",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    /// The original's default.
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    pub const ALL: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Edge::Top => "From the top",
+            Edge::Bottom => "From the bottom",
+            Edge::Left => "From the left",
+            Edge::Right => "From the right",
+        }
+    }
+}
+
+impl Transition {
+    pub fn new(kind: TransitionKind) -> Self {
+        Self { kind, duration: 1.0, from: Edge::default() }
+    }
+
+    /// The effect running at `t` for something seen from `start` to `end`,
+    /// and how much of it is seen, from 0 to 1. While entering and leaving
+    /// at once, the less seen counts.
+    pub fn progress(ends: (Option<&Transition>, Option<&Transition>), start: f32, end: f32, t: f32) -> Option<(Transition, f32)> {
+        if t < start || t > end {
+            return None;
+        }
+        let part = |tr: &Transition, gone: f32| {
+            let length = tr.duration.max(0.0);
+            (gone < length).then(|| (*tr, (gone / length).clamp(0.0, 1.0)))
+        };
+        let entering = ends.0.and_then(|tr| part(tr, t - start));
+        let leaving = ends.1.and_then(|tr| part(tr, end - t));
+        match (entering, leaving) {
+            (Some(a), Some(b)) => Some(if b.1 < a.1 { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2023,6 +2151,19 @@ mod tests {
     }
 
     #[test]
+    fn worn_headgear_is_saved_only_when_there_is_one() {
+        let ch = Character::default();
+        let mut a = Actor::new(&ch, 1);
+        let plain = serde_json::to_string(&a).unwrap();
+        assert!(!plain.contains("worn"), "{plain}");
+        a.worn = Some("cc_crown.swf".into());
+        let back: Actor = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back.worn.as_deref(), Some("cc_crown.swf"));
+        let old: Actor = serde_json::from_str(&plain).unwrap();
+        assert_eq!(old.worn, None);
+    }
+
+    #[test]
     fn old_keys_load_with_defaults() {
         let json = r#"{"t":0,"x":1,"y":2,"scale_x":1,"scale_y":1,"rotation":0,"flip":false}"#;
         let key: MotionPoint = serde_json::from_str(json).unwrap();
@@ -2030,5 +2171,42 @@ mod tests {
         assert_eq!(key.ease, Ease::Steady);
         let back = serde_json::to_string(&key).unwrap();
         assert!(!back.contains("opacity") && !back.contains("ease"), "{back}");
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn enter_and_exit_effects_run_over_their_length() {
+        let enter = Transition::new(TransitionKind::Fade);
+        assert_eq!(enter.duration, 1.0, "a second, like the original's 24 frames");
+        let exit = Transition { duration: 0.5, ..Transition::new(TransitionKind::Wipe) };
+        let ends = (Some(&enter), Some(&exit));
+        // Seen from 2 to 6 seconds.
+        assert_eq!(Transition::progress(ends, 2.0, 6.0, 1.0), None, "not there yet");
+        let (t, p) = Transition::progress(ends, 2.0, 6.0, 2.25).unwrap();
+        assert_eq!((t.kind, p), (TransitionKind::Fade, 0.25));
+        assert_eq!(Transition::progress(ends, 2.0, 6.0, 4.0), None, "wholly seen in between");
+        let (t, p) = Transition::progress(ends, 2.0, 6.0, 5.75).unwrap();
+        assert_eq!((t.kind, p), (TransitionKind::Wipe, 0.5));
+        // Too short to finish entering before leaving: the less seen counts.
+        let (t, p) = Transition::progress(ends, 2.0, 2.4, 2.3).unwrap();
+        assert_eq!(t.kind, TransitionKind::Wipe);
+        assert!((p - 0.2).abs() < 1e-5, "{p}");
+        assert_eq!(Transition::progress((None, None), 2.0, 6.0, 2.1), None);
+    }
+
+    #[test]
+    fn effects_are_saved_only_when_there_are_some() {
+        let ch = Character::default();
+        let mut actor = Actor::new(&ch, 1);
+        assert!(!serde_json::to_string(&actor).unwrap().contains("enter"));
+        actor.enter = Some(Transition::new(TransitionKind::IrisCircle));
+        let json = serde_json::to_string(&actor).unwrap();
+        let back: Actor = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.enter, actor.enter);
+        assert_eq!(back.exit, None);
     }
 }

@@ -72,7 +72,7 @@ pub fn project_from_film(
     if project.scenes.is_empty() {
         anyhow::bail!("movie.xml has no scenes");
     }
-    add_stock_cast(film, &mut project, warnings);
+    add_stock_cast(film, &mut project);
     for scene in &mut project.scenes {
         for actor in &mut scene.actors {
             if let Some(c) = project.cast.iter().find(|c| c.id == actor.character_id) {
@@ -86,7 +86,7 @@ pub fn project_from_film(
 }
 
 /// Add every ready-made character the film uses to the cast.
-fn add_stock_cast(film: &XmlNode, project: &mut Project, warnings: &mut Vec<String>) {
+fn add_stock_cast(film: &XmlNode, project: &mut Project) {
     let actions = film
         .children_named("scene")
         .flat_map(|s| s.children_named("char"))
@@ -99,12 +99,7 @@ fn add_stock_cast(film: &XmlNode, project: &mut Project, warnings: &mut Vec<Stri
         if project.character(&character.id).is_some() {
             continue;
         }
-        if theme != project.theme_id {
-            warnings.push(format!(
-                "{} comes from the '{theme}' theme; a movie can only show ready-made characters from its own theme ('{}')",
-                character.name, project.theme_id
-            ));
-        }
+        // One from another theme is drawn with that theme's art.
         project.cast.push(character);
     }
 }
@@ -313,6 +308,13 @@ fn actor_from_xml(
             .and_then(|p| p.child_text("file"))
             .filter(|file| !file.is_empty())
             .map(str::to_string),
+        worn: node
+            .child("wear")
+            .and_then(|p| p.child_text("file"))
+            .filter(|file| !file.is_empty())
+            .map(str::to_string),
+        enter: None,
+        exit: None,
     };
 
     if let Some(head) = node.child("head").and_then(|h| h.child_text("file")) {
@@ -474,6 +476,8 @@ fn prop_from_xml(node: &XmlNode, window: MotionWindow, offset: (f32, f32)) -> Pr
         motion: None,
         attached: node.attr("attached") == Some("Y"),
         speed: 1.0,
+        enter: None,
+        exit: None,
     };
     for c in node.children_named("color") {
         if let (Some(role), Some(hex)) = (c.attr("r"), legacy_color(c.text_trim())) {
@@ -635,6 +639,22 @@ mod tests {
         assert!(actor.flip);
         let ch = p.character(&actor.character_id).unwrap();
         assert_eq!(ch.prebuilt_id.as_deref(), Some("ben10_char"));
+    }
+
+    /// The original saved a worn prop as `<wear>` inside the character, and
+    /// one in the hand as `<prop>`.
+    #[test]
+    fn worn_and_held_props_are_read() {
+        let film = parse_xml(
+            r#"<film><scene id="S" adelay="48"><char id="B"><action face="1">ben10.ben10_char.stand.swf</action><x>200</x><y>200</y><prop id="P"><file>custom.cc_book.swf</file></prop><wear id="W"><file>custom.cc_crown.swf</file></wear></char><char id="C"><action face="1">ben10.ben10_char.stand.swf</action><x>300</x><y>200</y></char></scene></film>"#,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let p = project_from_film(&film, &[], &BTreeMap::new(), "ben10", &mut warnings).unwrap();
+        let [a, b] = p.scenes[0].actors.as_slice() else { panic!("two characters") };
+        assert_eq!(a.held.as_deref(), Some("custom.cc_book.swf"));
+        assert_eq!(a.worn.as_deref(), Some("custom.cc_crown.swf"));
+        assert_eq!((b.held.as_deref(), b.worn.as_deref()), (None, None));
     }
 
     #[test]

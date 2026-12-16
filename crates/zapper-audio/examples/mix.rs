@@ -14,7 +14,7 @@ fn main() {
         .unwrap_or_else(|| "116_short_turn_back_around_0061.mp3".into());
     let out = args.next().unwrap_or_else(|| "/tmp/opencode/mix.wav".into());
     let store = AssetStore::require_default().expect("store");
-    let mut catalogs = CatalogCache::new(store.clone());
+    let catalogs = CatalogCache::new(store.clone());
     let catalog = catalogs.get("custom").expect("catalog");
     let mut project = Project::default();
     let mut scene = Scene {
@@ -46,6 +46,9 @@ fn main() {
         motion: None,
         look_at_camera: false,
         held: None,
+        worn: None,
+        enter: None,
+        exit: None,
     };
     actor.speech.push(SpeechCue {
         time: 1.0,

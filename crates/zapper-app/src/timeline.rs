@@ -151,7 +151,7 @@ impl ZapperApp {
     /// A scene with another length, everything in it as fast as before.
     fn resized(&self, mut scene: Scene, length: f32) -> Scene {
         edit::resize(&mut scene, length.min(LONGEST_SCENE), self.stage_size(), |actor, cue| {
-            edit::resting_action(&self.project, &self.catalog, actor, cue)
+            edit::resting_action(&self.project, &|c| self.catalog_of(c), actor, cue)
         });
         scene
     }
@@ -1170,7 +1170,7 @@ impl ZapperApp {
     }
 
     fn is_effect_sound(&self, asset_id: &str) -> bool {
-        let found = self.catalog.sounds.iter().find(|s| s.id == asset_id || s.file == asset_id);
+        let found = self.find_entry(zapper_core::AssetKind::Sound, asset_id);
         found.is_some_and(|s| s.subtype == "soundeffect")
     }
 

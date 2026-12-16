@@ -44,7 +44,7 @@ fn main() {
     let store = AssetStore::require_default()
         .expect("asset store")
         .with_extra_root(&dest);
-    let mut catalogs = CatalogCache::new(store.clone());
+    let catalogs = CatalogCache::new(store.clone());
     let catalog = catalogs.get(&project.theme_id).expect("theme catalog");
     let mut renderer = StageRenderer::new(store, Arc::clone(&catalog));
     for (i, t) in times.iter().enumerate() {

@@ -256,6 +256,10 @@ pub struct DrawOp {
     /// expression clip replaces.
     #[serde(default)]
     pub default_head: bool,
+    /// Part of the drawing named `theTop` in a headgear prop. The original
+    /// moved it to the top of the wearer's head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wear_top: bool,
     /// What this entry does. Most draw their path; the others group the
     /// entries between them.
     #[serde(default)]
@@ -361,6 +365,7 @@ impl DrawOp {
             role: None,
             alpha: 1.0,
             default_head: false,
+            wear_top: false,
             mark,
         }
     }
@@ -748,6 +753,7 @@ fn push_draw_op(
     out.push(DrawOp {
         path: Arc::new(path),
         default_head: false,
+        wear_top: false,
         mark: Mark::Draw,
         matrix,
         fill,
@@ -1607,6 +1613,11 @@ impl Importer {
         if p.name.as_deref() == Some("defaultHead") {
             for op in &mut out[first_new..] {
                 op.default_head = true;
+            }
+        }
+        if p.name.as_deref() == Some("theTop") {
+            for op in &mut out[first_new..] {
+                op.wear_top = true;
             }
         }
     }

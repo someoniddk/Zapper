@@ -198,12 +198,12 @@ impl ZapperApp {
                         }
                         ui.label(RichText::new("Character Creator").size(16.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.theme_menu(ui, ctx);
+                            self.theme_menu(ui);
                         });
                         return;
                     }
                     ui.add_space(4.0);
-                    self.theme_menu(ui, ctx);
+                    self.theme_menu(ui);
                     let tip = "Import a classic movie ZIP (Ctrl+I)";
                     if icons::sized_button(ui, Icon::Import, true, tip, 34.0).clicked() {
                         self.show_import();
@@ -248,7 +248,7 @@ impl ZapperApp {
             });
     }
 
-    fn theme_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn theme_menu(&mut self, ui: &mut egui::Ui) {
         let themes: Vec<(String, String)> = self
             .catalogs
             .summaries()
@@ -256,19 +256,19 @@ impl ZapperApp {
             .map(|s| (s.id.clone(), s.name.clone()))
             .collect();
         egui::ComboBox::from_id_salt("theme_picker")
-            .selected_text(RichText::new(&self.catalog.name).size(14.0))
+            .selected_text(RichText::new(&self.shelf.name).size(14.0))
             .width(160.0)
             .height(420.0)
             .show_ui(ui, |ui| {
                 for (id, name) in &themes {
-                    let on = *id == self.catalog.id;
+                    let on = *id == self.shelf.id;
                     if ui.selectable_label(on, name).clicked() && !on {
-                        self.request(Pending::Theme(id.clone()), ctx);
+                        self.show_theme(id);
                     }
                 }
             })
             .response
-            .on_hover_text("Choose a theme. This starts a new video.");
+            .on_hover_text("The theme the tray shows. One video can have things from many themes.");
     }
 
     fn main_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -522,7 +522,7 @@ impl ZapperApp {
     }
 
     fn backgrounds_tray(&mut self, ui: &mut egui::Ui) {
-        let catalog = self.catalog.clone();
+        let catalog = self.shelf.clone();
         egui::Frame::default().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -559,13 +559,19 @@ impl ZapperApp {
 
     pub(crate) fn background_thumb(&mut self, entry: &AssetEntry) -> Option<TextureHandle> {
         let (store, theme_id) = (&self.store, &self.catalog.id);
+        // Another theme's are named `theme.id`.
+        let (theme, id) = entry
+            .id
+            .split_once('.')
+            .filter(|(t, rest)| rest.contains('.') && store.theme_dir(t).is_dir())
+            .unwrap_or((theme_id.as_str(), entry.id.as_str()));
         self.thumbs.get(&format!("bg:{}", entry.id), || {
             entry
                 .thumb
                 .as_ref()
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
-                .or_else(|| store.background_preview(theme_id, &entry.id))
+                .or_else(|| store.background_preview(theme, id))
                 .map(Source::Image)
                 .or_else(|| {
                     store
@@ -584,15 +590,18 @@ impl ZapperApp {
         shot: Shot,
         character: impl FnOnce() -> Character,
     ) -> Option<TextureHandle> {
-        let (store, catalog) = (self.project_store(), &self.catalog);
+        let (store, renderer) = (self.project_store(), &self.renderer);
         self.thumbs.get(&format!("pose:{look}:{action}:{facial}:{shot:?}"), || {
+            let character = character();
+            // Drawn in its own theme.
+            let catalog = renderer.catalog_for(&character);
             let pose = Pose {
-                character: character(),
+                character,
                 action: action.into(),
                 facial: facial.into(),
                 shot,
             };
-            Some(Source::Character(Box::new(pose), store, catalog.clone()))
+            Some(Source::Character(Box::new(pose), store, catalog))
         })
     }
 
@@ -605,7 +614,7 @@ impl ZapperApp {
         }
         let names = ["My characters", "Stock characters", "This video"];
         self.with_groups(ui, &names, |app, ui, group, query| {
-            let catalog = app.catalog.clone();
+            let catalog = app.shelf.clone();
             let mut act = None;
             let portrait = |id, plus| Grid {
                 id,
@@ -676,8 +685,8 @@ impl ZapperApp {
                         }
                     };
                     let key = |i: usize| match ready.get(i) {
-                        Some(p) => format!("ready:{}", p.id),
-                        None => format!("shape:{}", shapes[i - ready.len()].id),
+                        Some(p) => format!("ready:{}:{}", catalog.id, p.id),
+                        None => format!("shape:{}:{}", catalog.id, shapes[i - ready.len()].id),
                     };
                     let grid = portrait("stock", None);
                     let pick = app.picture_grid(ui, grid, &names, None, |app, i| {
@@ -749,7 +758,7 @@ impl ZapperApp {
     fn props_tray(&mut self, ui: &mut egui::Ui) {
         let names = ["Handheld", "Wearable", "Others"];
         self.with_groups(ui, &names, |app, ui, group, query| {
-            let catalog = app.catalog.clone();
+            let catalog = app.shelf.clone();
             let is = |p: &AssetEntry, tag: &str| p.tags.iter().any(|t| t == tag);
             let entries: Vec<&AssetEntry> = catalog
                 .props
@@ -765,6 +774,10 @@ impl ZapperApp {
             scroll(ui, "props", |ui| {
                 if names.is_empty() {
                     theme::muted(ui, "This theme has nothing here.");
+                } else if query.is_empty() && group == 0 {
+                    theme::muted(ui, "Drop one on a character to put it in their hand.");
+                } else if query.is_empty() && group == 1 {
+                    theme::muted(ui, "Drop one on a character to put it on their head.");
                 }
                 let pick = app.picture_grid(ui, squares("prop"), &names, None, |app, i| {
                     app.clip_thumb(entries[i], AssetKind::Prop)
@@ -831,7 +844,7 @@ impl ZapperApp {
                 app.own_sounds(ui);
                 return;
             }
-            let catalog = app.catalog.clone();
+            let catalog = app.shelf.clone();
             let entries: Vec<&AssetEntry> = catalog
                 .sounds
                 .iter()
@@ -940,7 +953,7 @@ impl ZapperApp {
                 app.camera_tray(ui);
                 return;
             }
-            let catalog = app.catalog.clone();
+            let catalog = app.shelf.clone();
             let entries: Vec<&AssetEntry> = catalog
                 .effects
                 .iter()

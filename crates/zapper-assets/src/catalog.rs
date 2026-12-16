@@ -105,7 +105,7 @@ fn theme_accent(id: &str) -> [u8; 3] {
 
 pub struct CatalogCache {
     store: AssetStore,
-    cache: HashMap<String, Arc<ThemeCatalog>>,
+    cache: std::sync::Mutex<HashMap<String, Arc<ThemeCatalog>>>,
     summaries: Vec<ThemeSummary>,
 }
 
@@ -114,7 +114,7 @@ impl CatalogCache {
         let summaries = list_themes(&store);
         Self {
             store,
-            cache: HashMap::new(),
+            cache: Default::default(),
             summaries,
         }
     }
@@ -126,7 +126,7 @@ impl CatalogCache {
     pub fn set_store(&mut self, store: AssetStore) {
         self.summaries = list_themes(&store);
         self.store = store;
-        self.cache.clear();
+        self.cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn summaries(&self) -> &[ThemeSummary] {
@@ -137,12 +137,13 @@ impl CatalogCache {
         self.summaries.iter().find(|s| s.id == id)
     }
 
-    pub fn get(&mut self, theme_id: &str) -> Result<Arc<ThemeCatalog>> {
-        if let Some(c) = self.cache.get(theme_id) {
+    pub fn get(&self, theme_id: &str) -> Result<Arc<ThemeCatalog>> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache.get(theme_id) {
             return Ok(c.clone());
         }
         let cat = Arc::new(load_catalog(&self.store, theme_id)?);
-        self.cache.insert(theme_id.to_string(), cat.clone());
+        cache.insert(theme_id.to_string(), cat.clone());
         Ok(cat)
     }
 }

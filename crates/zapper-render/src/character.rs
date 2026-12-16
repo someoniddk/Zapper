@@ -58,6 +58,8 @@ pub struct CharacterAssets {
     /// Head parts, back to front.
     pub head: Vec<HeadPart>,
     pub figure: Figure,
+    /// Something worn on the head: a hat, glasses, a mask.
+    pub wear: Option<Arc<Clip>>,
 }
 
 /// One drawing on the head.
@@ -304,12 +306,14 @@ impl CharacterAssets {
     ) {
         let (head_x, head_y) = self.figure.head;
         if slot.kind == "theHead" {
+            // The head's container; the design moves and sizes the head in it.
+            let neck = slot.own.inverse().map_or(place, |undo| place * undo);
             let mut place = place;
             if self.figure.head != (1.0, 1.0) || self.figure.head_at != (0.0, 0.0) {
                 let (dx, dy) = self.figure.head_at;
-                let neck = slot.own.inverse().map_or(place, |undo| place * undo);
                 place = neck * translate(dx, dy) * scale(head_x, head_y);
             }
+            let first = out.len();
             out.extend(self.head.iter().map(|part| Piece {
                 category: &part.category,
                 ops: part.ops(pose),
@@ -318,6 +322,17 @@ impl CharacterAssets {
                 alpha,
                 colors: (!part.colors.is_empty()).then_some(&part.colors),
             }));
+            if let Some(wear) = &self.wear {
+                // The top of the drawn head, in the container's own units.
+                let undo = neck.inverse().unwrap_or(Mat::IDENTITY);
+                let top = out[first..]
+                    .iter()
+                    .filter_map(|p| ops_bounds(p.ops, undo * p.place))
+                    .map(|b| b.1)
+                    .reduce(f32::min)
+                    .unwrap_or(0.0);
+                out.extend(wear_pieces(wear, pose.frame, unscaled(neck), top, alpha));
+            }
             return;
         }
         let Some((category, clip)) = self.body.get_key_value(&slot.kind) else {
@@ -428,6 +443,41 @@ impl CharacterAssets {
             _ => None,
         })
     }
+}
+
+/// A worn prop, the way the original put it on: in the head's container, at
+/// one size whatever the head's size (`at` has no scale), with its part named
+/// `theTop` moved to `top`, the top of the head in the container's units.
+fn wear_pieces(wear: &Clip, frame: usize, at: Mat, top: f32, alpha: f32) -> Vec<Piece<'_>> {
+    let i = frame % wear.frames.len().max(1);
+    let Some(ops) = wear.frames.get(i).map(|f| f.ops.as_slice()) else {
+        return Vec::new();
+    };
+    let lift = wear_lift(wear, i, top);
+    ops.chunk_by(|a, b| a.wear_top == b.wear_top)
+        .map(|run| Piece {
+            category: "GoWear",
+            ops: run,
+            clip: wear,
+            place: if run[0].wear_top { at * lift } else { at },
+            alpha,
+            colors: None,
+        })
+        .collect()
+}
+
+/// How far the drawing named `theTop` in frame `i` of a worn prop moves, so
+/// that its own `y` is `top`. It sits in the part named `theWear`.
+pub(crate) fn wear_lift(wear: &Clip, i: usize, top: f32) -> Mat {
+    let nodes = wear.nodes.get(i);
+    let node = |name: &str| nodes.and_then(|n| n.get(name)).map(|n| n.matrix);
+    let Some(the_top) = node("theTop") else {
+        return Mat::IDENTITY;
+    };
+    let parent = node("theWear").unwrap_or(Mat::IDENTITY);
+    let own = parent.inverse().map_or(the_top, |undo| undo * the_top);
+    let dy = top - own.ty;
+    translate(parent.c * dy, parent.d * dy)
 }
 
 /// Where a hand in a drawing holds something, and after how many steps it is

@@ -19,7 +19,7 @@ fn main() {
         .unwrap_or_else(|| "/tmp/opencode/cw_character.png".into());
 
     let store = AssetStore::require_default().expect("asset store");
-    let mut catalogs = CatalogCache::new(store.clone());
+    let catalogs = CatalogCache::new(store.clone());
     let catalog = catalogs.get(&theme).expect("theme catalog");
     let character = default_character(&catalog).expect("default character");
     eprintln!(

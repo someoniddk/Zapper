@@ -155,5 +155,7 @@ pub fn bubble_from_asset(
         layer: node.attr("index").and_then(|s| s.parse().ok()).unwrap_or(100),
         hidden: false,
         locked: false,
+        enter: None,
+        exit: None,
     })
 }

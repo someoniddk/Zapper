@@ -202,3 +202,26 @@ fn cache_roundtrip() {
     assert!(Arc::ptr_eq(&a, &b), "cache must return the same Arc");
     assert_eq!(cache.len(), 1);
 }
+
+/// Headgear keeps its drawing in a part named `theTop`, which the original
+/// moved to the top of the head. The loader marks that drawing and keeps
+/// where it was.
+#[test]
+fn headgear_marks_the_drawing_on_top() {
+    let Some(store) = store() else { return };
+    let cache = ClipCache::new(8);
+    for file in ["cc_crown.swf", "cc_beanie_hat.swf"] {
+        let path = store.resolve_theme_asset("custom", zapper_core::AssetKind::Prop, file).expect(file);
+        let clip = cache.load_animated(&path).expect("load");
+        let ops = &clip.frames[0].ops;
+        let top = ops.iter().filter(|op| op.wear_top).count();
+        assert!(top > 0, "{file}: nothing marked");
+        let node = clip.nodes[0].get("theTop").expect("theTop is a named node");
+        assert!(node.matrix.ty < -10.0, "{file}: theTop at {}", node.matrix.ty);
+        assert!(clip.nodes[0].contains_key("theWear"), "{file}");
+    }
+    // Other props have nothing marked.
+    let path = store.resolve_theme_asset("custom", zapper_core::AssetKind::Prop, "cc_book.swf").expect("a book");
+    let book = cache.load_animated(&path).expect("load");
+    assert!(book.frames.iter().all(|f| f.ops.iter().all(|op| !op.wear_top)));
+}

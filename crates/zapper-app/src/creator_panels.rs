@@ -499,7 +499,7 @@ impl ZapperApp {
         let look = std::mem::replace(&mut self.creator.character, mine.0);
         self.creator.piece = mine.1;
         let text = serde_json::to_string(&look).unwrap_or_default();
-        let (store, shared) = (&self.store, &self.catalog);
+        let (store, shared) = (&self.store, &self.shelf);
         let ready = self.thumbs.get(&format!("part:{category}:{text}"), || {
             Some(Source::Part(Box::new(look), key, store.clone(), shared.clone()))
         });

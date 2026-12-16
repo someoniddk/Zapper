@@ -551,7 +551,8 @@ impl ZapperApp {
     }
 
     pub(crate) fn creator_ui(&mut self, ctx: &egui::Context) {
-        let catalog = self.catalog.clone();
+        // Characters are made in the theme the tray shows.
+        let catalog = self.shelf.clone();
         self.creator.sync(&catalog);
         if self.creator.animating {
             // Parts hold still while one is being moved.

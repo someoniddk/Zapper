@@ -1,8 +1,10 @@
 //! Changes to scenes and the objects in them, without any drawing.
 
+use std::sync::Arc;
+
 use zapper_core::{
     new_id, ActionCue, Actor, Bubble, BubbleKind, Camera, CameraKey, EffectObject, MotionPath,
-    MotionPoint, Project, PropObject, Scene, ScriptedEffect, SoundClip, ThemeCatalog, Ease,
+    MotionPoint, Project, PropObject, Scene, ScriptedEffect, SoundClip, ThemeCatalog, Ease, Transition,
 };
 
 use crate::app::Selection;
@@ -259,6 +261,19 @@ pub fn motion_mut<'a>(scene: &'a mut Scene, what: &Selection) -> Option<&'a mut 
             .iter_mut()
             .find(|p| p.id == *id)
             .map(|p| &mut p.motion),
+        _ => None,
+    }
+}
+
+/// How something enters and leaves: its two effects.
+pub fn transitions_mut<'a>(
+    scene: &'a mut Scene,
+    what: &Selection,
+) -> Option<(&'a mut Option<Transition>, &'a mut Option<Transition>)> {
+    match what {
+        Selection::Actor(id) => scene.actor_mut(id).map(|a| (&mut a.enter, &mut a.exit)),
+        Selection::Prop(id) => scene.props.iter_mut().find(|p| p.id == *id).map(|p| (&mut p.enter, &mut p.exit)),
+        Selection::Bubble(id) => scene.bubbles.iter_mut().find(|b| b.id == *id).map(|b| (&mut b.enter, &mut b.exit)),
         _ => None,
     }
 }
@@ -691,8 +706,11 @@ pub fn duplicate(scene: &Scene) -> Scene {
     copy
 }
 
+/// The theme each character comes from.
+pub type Themes<'a> = &'a dyn Fn(&zapper_core::Character) -> Arc<ThemeCatalog>;
+
 /// The scene that follows: same place, everybody where they ended up.
-pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Scene {
+pub fn continued(scene: &Scene, project: &Project, themes: Themes) -> Scene {
     let end = scene.duration;
     let mut next = Scene {
         id: new_id("scene"),
@@ -714,13 +732,15 @@ pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Sc
         let (x, y, w, h, rotation, flip) = actor.transform_at(local, end);
         Placement { x, y, scale_x: w, scale_y: h, rotation, flip }.write_actor(&mut a);
         a.motion = None;
+        // Already there, and staying.
+        (a.enter, a.exit) = (None, None);
         a.speech.clear();
         (a.start, a.duration) = (0.0, 0.0);
         if let Some(cue) = actor.cue_at(local) {
             let mut cue = cue.clone();
             cue.phase = cue.played(local);
             cue.time = 0.0;
-            if let Some(rest) = resting_action(project, catalog, actor, &cue) {
+            if let Some(rest) = resting_action(project, themes, actor, &cue) {
                 (cue.action_id, cue.phase, cue.speed) = (rest, 0.0, 1.0);
             }
             a.cues = vec![cue];
@@ -735,6 +755,7 @@ pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Sc
         let (x, y, w, h, rotation, flip) = prop.transform_at(end, end);
         Placement { x, y, scale_x: w, scale_y: h, rotation, flip }.write_prop(&mut p);
         p.motion = None;
+        (p.enter, p.exit) = (None, None);
         (p.start, p.duration) = (0.0, 0.0);
         next.props.push(p);
     }
@@ -744,6 +765,7 @@ pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Sc
         if stays && bubble.visible_at(end) {
             let mut b = bubble.clone();
             (b.start, b.duration) = (0.0, next.duration);
+            (b.enter, b.exit) = (None, None);
             next.bubbles.push(b);
         }
     }
@@ -758,13 +780,9 @@ pub fn continued(scene: &Scene, project: &Project, catalog: &ThemeCatalog) -> Sc
 }
 
 /// Walking ends with the scene: the next one starts standing.
-pub fn resting_action(
-    project: &Project,
-    catalog: &ThemeCatalog,
-    actor: &Actor,
-    cue: &ActionCue,
-) -> Option<String> {
+pub fn resting_action(project: &Project, themes: Themes, actor: &Actor, cue: &ActionCue) -> Option<String> {
     let character = project.character(&actor.character_id)?;
+    let catalog = &themes(character);
     if let Some(id) = &character.prebuilt_id {
         let pb = catalog.prebuilt(id)?;
         let moving = pb.actions.iter().any(|a| a.id == cue.action_id && a.file == pb.motion);
@@ -1225,7 +1243,7 @@ mod tests {
         (gone.id, gone.duration) = ("gone".into(), 1.0);
         s.actors.push(gone);
         s.sounds.push(SoundClip::new("a.mp3", "A", 2.0));
-        let next = continued(&s, &Project::default(), &ThemeCatalog::default());
+        let next = continued(&s, &Project::default(), &|_| Arc::new(ThemeCatalog::default()));
         assert_eq!(next.actors.len(), 1);
         let a = &next.actors[0];
         assert_eq!(a.x, 230.0);
@@ -1233,6 +1251,22 @@ mod tests {
         // The pose carries on instead of starting over.
         assert_eq!(a.cues[0].phase, 4.0);
         assert_eq!(next.duration, 2.5);
+    }
+
+    #[test]
+    fn who_carries_on_does_not_enter_or_leave_again() {
+        let mut s = scene();
+        let fade = Some(zapper_core::Transition::new(zapper_core::TransitionKind::Fade));
+        (s.actors[0].enter, s.actors[0].exit) = (fade, fade);
+        let mut prop = PropObject::new("p.swf", "P", 1);
+        (prop.enter, prop.exit) = (fade, fade);
+        s.props.push(prop);
+        let sign = Bubble { kind: BubbleKind::Sign, enter: fade, exit: fade, duration: s.duration, ..Bubble::default() };
+        s.bubbles.push(sign);
+        let next = continued(&s, &Project::default(), &|_| Arc::new(ThemeCatalog::default()));
+        assert!(next.actors[0].enter.is_none() && next.actors[0].exit.is_none());
+        assert!(next.props[0].enter.is_none() && next.props[0].exit.is_none());
+        assert!(next.bubbles[0].enter.is_none() && next.bubbles[0].exit.is_none());
     }
 
     #[test]

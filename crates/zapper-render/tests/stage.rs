@@ -386,3 +386,177 @@ fn faded_keys_hide_characters_and_props() {
     let seen = renderer.render_project(&q, 0.5, 275, 180);
     assert!(seen.data() != empty.data(), "a visible prop is missing");
 }
+
+/// Box of the pixels that differ between two pictures: left, top, right, bottom.
+fn changed_box(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> Option<(u32, u32, u32, u32)> {
+    let w = a.width();
+    let mut out: Option<(u32, u32, u32, u32)> = None;
+    for (i, (p, q)) in a.pixels().iter().zip(b.pixels()).enumerate() {
+        if p != q {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            out = Some(out.map_or((x, y, x, y), |(l, t, r, bo)| (l.min(x), t.min(y), r.max(x), bo.max(y))));
+        }
+    }
+    out
+}
+
+/// Top of the drawn head of the first character, in stage units.
+fn head_top(p: &Project, r: &mut StageRenderer) -> f32 {
+    let body = |k: &str| k.starts_with("Go") || k.ends_with("_body");
+    let anatomy = r.anatomy(p, &p.scenes[0].actors[0], 0.0).expect("a modular character");
+    anatomy.parts.iter().filter(|(k, _)| !body(k)).map(|(_, b)| b[1]).fold(f32::MAX, f32::min)
+}
+
+/// A hat goes on top of the head, the way the original put its `theTop`
+/// there, in front of the hair.
+#[test]
+fn a_worn_hat_sits_on_the_head() {
+    let Some((mut p, mut r)) = newcomer("custom") else { return };
+    let bare = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    let top = head_top(&p, &mut r);
+    p.scenes[0].actors[0].worn = Some("cc_crown.swf".into());
+    let crowned = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    let (l, t, rr, b) = changed_box(&bare, &crowned).expect("the crown is drawn");
+    let (t, b) = (t as f32, b as f32);
+    assert!(t < top - 5.0, "the crown sticks up above the head: crown {t}..{b}, head top {top}");
+    assert!(b > top, "it touches the head: crown {t}..{b}, head top {top}");
+    assert!(b < top + 60.0, "it is not on the face: crown {t}..{b}, head top {top}");
+    let anatomy = r.anatomy(&p, &p.scenes[0].actors[0], 0.0).unwrap();
+    let (nx, _) = anatomy.neck.apply(0.0, 0.0);
+    assert!((l as f32) < nx + 20.0 && (rr as f32) > nx - 20.0, "over the head, not beside it");
+    // Taking it off gives the same picture as before.
+    p.scenes[0].actors[0].worn = None;
+    assert!(r.render_scene(&p, &p.scenes[0], 0.0, 550, 360).data() == bare.data());
+}
+
+/// The original kept headgear at one size, whatever the size of the head,
+/// and moved it to the new top of the head.
+#[test]
+fn a_hat_keeps_its_size_on_a_bigger_head() {
+    let Some((mut p, mut r)) = newcomer("custom") else { return };
+    let measure = |p: &mut Project, r: &mut StageRenderer| {
+        p.scenes[0].actors[0].worn = None;
+        let bare = r.render_scene(p, &p.scenes[0], 0.0, 550, 360);
+        p.scenes[0].actors[0].worn = Some("cc_crown.swf".into());
+        let hat = r.render_scene(p, &p.scenes[0], 0.0, 550, 360);
+        changed_box(&bare, &hat).expect("the crown is drawn")
+    };
+    let small = measure(&mut p, &mut r);
+    p.cast[0].figure.head = (1.4, 1.4);
+    let big = measure(&mut p, &mut r);
+    let width = |b: (u32, u32, u32, u32)| b.2 as i64 - b.0 as i64;
+    assert!((width(small) - width(big)).abs() <= 3, "same size: {small:?} and {big:?}");
+    assert!(big.1 + 5 < small.1, "higher on the bigger head: {small:?} and {big:?}");
+}
+
+/// Ready-made characters wear things too, on their own head.
+#[test]
+fn ready_made_characters_wear_hats() {
+    let Some((catalog, mut r)) = setup("ben10") else { return };
+    let (mut p, _) = ben(&catalog, "stand", false);
+    let bare = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    p.scenes[0].actors[0].worn = Some("custom.cc_crown.swf".into());
+    let crowned = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    let (_, t, _, b) = changed_box(&bare, &crowned).expect("the crown is drawn");
+    // Ben stands with his feet at y 330; his head is in the top part.
+    assert!(b < 250 && b > t + 5, "crown {t}..{b}");
+}
+
+/// A video of one theme shows characters from another as they look at home.
+#[test]
+fn characters_from_another_theme_look_the_same() {
+    let Some((ben10, mut at_home)) = setup("ben10") else { return };
+    let Some((_, mut abroad)) = setup("custom") else { return };
+    let (mut p, _) = ben(&ben10, "stand", false);
+    let home = at_home.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    p.theme_id = "custom".into();
+    let away = abroad.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    assert!(changed_box(&tiny_skia::Pixmap::new(550, 360).unwrap(), &away).is_some(), "Ben is drawn");
+    assert!(home.data() == away.data(), "Ben looks as in his own theme");
+
+    // The same for a character made in the creator.
+    let Some((mut p, mut anime)) = newcomer("anime") else { return };
+    let home = anime.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    p.theme_id = "custom".into();
+    let away = abroad.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    assert!(home.data() == away.data(), "the anime character looks as at home");
+}
+
+/// Props and backgrounds of another theme are named `theme.file`.
+#[test]
+fn props_and_backgrounds_from_another_theme_are_drawn() {
+    let Some((_, mut r)) = setup("custom") else { return };
+    let Some((anime, _)) = setup("anime") else { return };
+    let Some(entry) = anime.backgrounds.iter().find(|b| b.file.ends_with(".swf")) else { return };
+    let empty = project("custom", vec![Scene::default()]);
+    let blank = r.render_scene(&empty, &empty.scenes[0], 0.0, 550, 360);
+    let mut scene = Scene::default();
+    scene.background = Some(SceneBackground {
+        asset_id: format!("anime.{}", entry.id),
+        name: entry.name.clone(),
+        file: Some(format!("anime.{}", entry.file)),
+        ..Default::default()
+    });
+    let p = project("custom", vec![scene]);
+    let bg = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    assert!(changed_box(&blank, &bg).is_some(), "the anime backdrop is drawn");
+
+    let Some(prop) = anime.props.iter().find(|p| p.id == "dining02_prop03.swf") else { return };
+    let mut scene = Scene::default();
+    let mut object = zapper_core::PropObject::new(format!("anime.{}", prop.id), prop.name.clone(), 1);
+    (object.x, object.y) = (275.0, 180.0);
+    scene.props.push(object);
+    let p = project("custom", vec![scene]);
+    let with = r.render_scene(&p, &p.scenes[0], 0.0, 550, 360);
+    assert!(changed_box(&blank, &with).is_some(), "the anime prop is drawn");
+}
+
+/// Enter and exit effects: unseen at the start of entering, part seen in the
+/// middle, and exactly as without the effect once it is over.
+#[test]
+fn enter_and_exit_effects_reveal_and_hide() {
+    use zapper_core::{Edge, Transition, TransitionKind};
+    let Some((mut p, mut r)) = newcomer("custom") else { return };
+    p.scenes[0].duration = 4.0;
+    let draw = |p: &Project, r: &mut StageRenderer, t: f32| {
+        r.render_scene(p, &p.scenes[0], t, 550, 360);
+        r.render_scene(p, &p.scenes[0], t, 550, 360)
+    };
+    let plain = draw(&p, &mut r, 2.0);
+    let mut empty = p.clone();
+    empty.scenes[0].actors.clear();
+    let nothing = draw(&empty, &mut r, 2.0);
+    let (x0, _, x1, _) = changed_box(&nothing, &plain).expect("the character is drawn");
+    for kind in TransitionKind::ALL {
+        let mut q = p.clone();
+        q.scenes[0].actors[0].enter = Some(Transition::new(kind));
+        q.scenes[0].actors[0].exit = Some(Transition { from: Edge::Left, ..Transition::new(kind) });
+        assert!(draw(&q, &mut r, 0.0).data() == nothing.data(), "{kind:?} hides at first");
+        let half = draw(&q, &mut r, 0.5);
+        assert!(half.data() != nothing.data() && half.data() != plain.data(), "{kind:?} shows part halfway");
+        assert!(draw(&q, &mut r, 2.0).data() == plain.data(), "{kind:?} is over");
+        let leaving = draw(&q, &mut r, 3.5);
+        assert!(leaving.data() != nothing.data() && leaving.data() != plain.data(), "{kind:?} leaves");
+    }
+    // A wipe from the left shows the left side first.
+    let mut q = p.clone();
+    q.scenes[0].actors[0].enter = Some(Transition { from: Edge::Left, ..Transition::new(TransitionKind::Wipe) });
+    let (l, _, rr, _) = changed_box(&nothing, &draw(&q, &mut r, 0.5)).unwrap();
+    assert!(l <= x0 + 1 && rr < x1 - 10 && rr > x0, "the left half: {l}..{rr} of {x0}..{x1}");
+}
+
+/// While a scene is being edited, everything is seen whole, so it can be
+/// picked; the effects play in the preview and the video.
+#[test]
+fn effects_wait_for_the_preview() {
+    use zapper_core::{Transition, TransitionKind};
+    let Some((mut p, mut r)) = newcomer("custom") else { return };
+    let view = zapper_render::StageView { editing: true, ..Default::default() };
+    let draw = |p: &Project, r: &mut StageRenderer| {
+        r.render_view(p, &p.scenes[0], 0.0, 550, 360, view);
+        r.render_view(p, &p.scenes[0], 0.0, 550, 360, view)
+    };
+    let plain = draw(&p, &mut r);
+    p.scenes[0].actors[0].enter = Some(Transition::new(TransitionKind::Fade));
+    assert!(draw(&p, &mut r).data() == plain.data());
+}

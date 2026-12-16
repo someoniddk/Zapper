@@ -31,6 +31,10 @@ the eyes.
 **Video editor**
 - The classic layout: tray on the left, stage in the middle, timeline below
 - Scenes, movement paths, enter and exit slides, camera shots, effects and speech bubbles
+- Enter and exit effects from the original: fade, wipe, iris, blinds, pixel
+  dissolve, blur and photo flash
+- Videos that mix themes: choose another theme in the menu at the top and its
+  characters, props, backgrounds and sounds join the same video
 - Keyframes for characters and props: move, grow, turn, flip and fade at chosen
   moments, steadily, smoothly, speeding up, slowing down or with a jump
 - A Layers window to see what is in front, drag things in front of each other,
@@ -40,7 +44,8 @@ the eyes.
 - A timeline where every bar can be moved, made longer or cropped. Nothing plays
   slower or faster because of it, and scenes grow to fit their sounds and effects
 - A speed for each animation, if you want one
-- Props a character can hold in their hand
+- Props a character can hold in their hand, and hats, glasses and masks they can
+  wear on their head
 - Actions you can try on the stage by pointing at them
 - Characters that look into the camera with one click
 - Export to MP4

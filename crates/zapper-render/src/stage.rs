@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use tiny_skia::{
@@ -15,11 +15,12 @@ use tiny_skia::{
     Color as SkColor, FillRule, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke,
     Transform,
 };
+use zapper_assets::catalog::load_catalog;
 use zapper_assets::store::AssetStore;
 use zapper_assets::swf_import::{Clip, ClipCache, ClipFrame, DrawOp, LayerBlend, Mark, Mat};
 use zapper_core::{
     parse_hex, AssetKind, BackdropPart, Bubble, BubbleKind, Character, CharacterKind, EffectObject,
-    Project, PropObject, Scene, SceneBackground, SpeechCue, ThemeCatalog, VoiceLevels, VOICE_RATE,
+    Project, PropObject, Scene, SceneBackground, SpeechCue, ThemeCatalog, Transition, VoiceLevels, VOICE_RATE,
 };
 
 use crate::character::{
@@ -207,6 +208,9 @@ fn mixes_plainly(clip: &Clip, frame: usize) -> bool {
 pub struct StageRenderer {
     store: AssetStore,
     catalog: Arc<ThemeCatalog>,
+    /// The other themes characters come from, loaded when first needed.
+    /// Shared with forks.
+    others: Arc<Mutex<HashMap<String, Option<Arc<ThemeCatalog>>>>>,
     clips: ClipCache,
     images: HashMap<PathBuf, Arc<Pixmap>>,
     backgrounds: HashMap<String, Arc<Pixmap>>,
@@ -234,6 +238,7 @@ impl StageRenderer {
         Self {
             store,
             catalog,
+            others: Arc::default(),
             clips: ClipCache::new(512),
             images: HashMap::new(),
             backgrounds: HashMap::new(),
@@ -277,7 +282,29 @@ impl StageRenderer {
     pub fn fork(&self) -> Self {
         let mut copy = Self::new(self.store.clone(), self.catalog.clone());
         copy.voices = self.voices.clone();
+        copy.others = self.others.clone();
         copy
+    }
+
+    /// The theme a character comes from. Videos can mix themes: a character
+    /// is drawn with the actions, faces and art of its own theme. One whose
+    /// theme is missing, or does not know it, is looked for in the video's.
+    pub fn catalog_for(&self, character: &Character) -> Arc<ThemeCatalog> {
+        let home = &self.catalog;
+        let theme = character.theme_id.as_str();
+        if theme.is_empty() || theme == home.id {
+            return home.clone();
+        }
+        let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+        let found = others
+            .entry(theme.to_string())
+            .or_insert_with(|| load_catalog(&self.store, theme).ok().map(Arc::new))
+            .clone();
+        let knows = |c: &Arc<ThemeCatalog>| match character.kind {
+            CharacterKind::Prebuilt => character.prebuilt_id.as_deref().and_then(|id| c.prebuilt(id)).is_some(),
+            _ => c.bodyshape(&character.bodyshape).is_some(),
+        };
+        found.filter(knows).unwrap_or_else(|| home.clone())
     }
 
     pub fn set_catalog(&mut self, catalog: Arc<ThemeCatalog>) {
@@ -480,9 +507,17 @@ impl StageRenderer {
         }
         items.sort_by_key(|(layer, order, _)| (*layer, *order));
 
+        // An enter or exit effect under way: what it is and how much is seen.
+        // While editing everything is seen whole, so it can be picked.
+        let showing = |enter: &Option<Transition>, exit: &Option<Transition>, start: f32, end: f32| {
+            let ends = (enter.as_ref(), exit.as_ref());
+            Transition::progress(ends, start, end, local_t).filter(|_| !view.editing)
+        };
         for (_, _, item) in items {
             match item {
                 Item::Prop(prop) => {
+                    let end = if prop.duration <= 0.0 { scene.duration } else { prop.start + prop.duration };
+                    let effect = showing(&prop.enter, &prop.exit, prop.start, end).map(|(t, seen)| (t, seen, sx));
                     if let Some(clip) = self.prop_clip(&prop.asset_id) {
                         let idle = if prop.attached { self.idle } else { 0.0 };
                         let f = object_frame(&clip, (local_t - prop.start) * zapper_core::playing_speed(prop.speed) + idle);
@@ -504,7 +539,7 @@ impl StageRenderer {
                         }
                         let place = world * m;
                         // Furniture that stands still is drawn once.
-                        let still = prop.motion.is_none() && mixes_plainly(&clip, f);
+                        let still = prop.motion.is_none() && effect.is_none() && mixes_plainly(&clip, f);
                         let key = still.then(|| {
                             let size = (canvas.width(), canvas.height(), prop.opacity_at(local_t, scene.duration));
                             format!("{}|{f}|{place:?}|{size:?}|{:?}", prop.asset_id, prop.colors)
@@ -514,19 +549,16 @@ impl StageRenderer {
                         };
                         match key {
                             Some(key) => self.furniture.draw(&mut canvas, key, draw),
-                            None => draw(&mut canvas),
+                            None => in_part(&mut canvas, effect, draw),
                         }
                     }
                 }
                 Item::Actor(actor) => {
-                    self.draw_actor(
-                        &mut canvas,
-                        project,
-                        actor,
-                        local_t,
-                        scene.duration,
-                        world,
-                    );
+                    let effect = showing(&actor.enter, &actor.exit, actor.start, actor.end(scene.duration));
+                    let effect = effect.map(|(t, seen)| (t, seen, sx));
+                    in_part(&mut canvas, effect, |canvas| {
+                        self.draw_actor(canvas, project, actor, local_t, scene.duration, world);
+                    });
                 }
                 Item::Effect(effect) if effect.scripted().is_some() => {
                     use zapper_core::ScriptedEffect::{FadeIn, FadeOut};
@@ -555,7 +587,9 @@ impl StageRenderer {
                     }
                 }
                 Item::Bubble(bubble) => {
-                    self.draw_bubble(&mut canvas, bubble, world);
+                    let effect = showing(&bubble.enter, &bubble.exit, bubble.start, bubble.start + bubble.duration);
+                    let effect = effect.map(|(t, seen)| (t, seen, sx));
+                    in_part(&mut canvas, effect, |canvas| self.draw_bubble(canvas, bubble, world));
                 }
             }
         }
@@ -596,15 +630,16 @@ impl StageRenderer {
             return;
         };
         let local_t = (scene_t - actor.start).max(0.0);
-        let pose = zapper_core::evaluate_actor(actor, &self.catalog, character, local_t);
+        let catalog = self.catalog_for(character);
+        let pose = zapper_core::evaluate_actor(actor, &catalog, character, local_t);
 
         if character.kind == CharacterKind::Prebuilt {
             self.draw_prebuilt_actor(canvas, actor, character, local_t, scene_duration, &pose, world);
             return;
         }
 
-        let cached = self.character_assets(character, &pose, actor.look_at_camera, actor.held.as_deref());
-        let palette = Palette::for_character(&self.catalog, character);
+        let cached = self.character_assets(character, &pose, Extras::of(actor));
+        let palette = Palette::for_character(&catalog, character);
         let m = actor_place(actor, cached.ground, local_t, scene_duration);
         let drawn = self.drawn_pose(actor, &pose, local_t);
         render_character(canvas, &cached.assets, &palette, world * m, &drawn, actor.opacity_at(local_t, scene_duration));
@@ -625,8 +660,8 @@ impl StageRenderer {
             return None;
         }
         let t = (t - actor.start).max(0.0);
-        let pose = zapper_core::evaluate_actor(actor, &self.catalog, character, t);
-        let cached = self.character_assets(character, &pose, actor.look_at_camera, actor.held.as_deref());
+        let pose = zapper_core::evaluate_actor(actor, &self.catalog_for(character), character, t);
+        let cached = self.character_assets(character, &pose, Extras::of(actor));
         let place = actor_place(actor, cached.ground, t, t.max(0.0001));
         let drawn = self.drawn_pose(actor, &pose, t);
         let assets = &cached.assets;
@@ -641,12 +676,13 @@ impl StageRenderer {
     /// One part of a character's design on its own, on nothing.
     pub fn part_picture(&mut self, character: &Character, category: &str, side: u32) -> Option<Pixmap> {
         let mut actor = zapper_core::Actor::new(character, 0);
-        if let Some(shape) = self.catalog.bodyshape(&character.bodyshape) {
+        let catalog = self.catalog_for(character);
+        if let Some(shape) = catalog.bodyshape(&character.bodyshape) {
             actor.cues[0].action_id = shape.default_action.clone();
         }
-        let pose = zapper_core::evaluate_actor(&actor, &self.catalog, character, 0.0);
-        let cached = self.character_assets(character, &pose, false, None);
-        let palette = Palette::for_character(&self.catalog, character);
+        let pose = zapper_core::evaluate_actor(&actor, &catalog, character, 0.0);
+        let cached = self.character_assets(character, &pose, Extras::default());
+        let palette = Palette::for_character(&catalog, character);
         let drawn = self.drawn_pose(&actor, &pose, 0.0);
         cached.assets.part_picture(category, &palette, &drawn, side)
     }
@@ -673,7 +709,7 @@ impl StageRenderer {
         pose: &zapper_core::ActorPose,
         world: Mat,
     ) {
-        let catalog = self.catalog.clone();
+        let catalog = self.catalog_for(character);
         let Some(pb) = character
             .prebuilt_id
             .as_deref()
@@ -726,30 +762,53 @@ impl StageRenderer {
         // same depth, so arms raised in front of the face stay in front.
         let facial = self.prebuilt_facial(&catalog, &pb.id, pose.facial_id.as_deref());
         let slot = ops.iter().position(|op| op.default_head);
-        let (Some(facial), Some(slot)) = (facial, slot) else {
+        let facial = facial.filter(|_| slot.is_some());
+        let head = nodes.get(f).and_then(|n| n.get("theHead")).map(|n| n.matrix);
+        // Something worn goes in the head's container, so it needs one.
+        let wear = actor.worn.as_deref().filter(|_| head.is_some()).and_then(|w| self.prop_clip_in(&catalog, w));
+        if facial.is_none() && wear.is_none() {
             draw_ops(canvas, ops, &clip.images, xform, alpha, &palette);
             return;
-        };
-        let head = nodes
-            .get(f)
-            .and_then(|n| n.get("theHead"))
-            .map(|n| n.matrix)
-            .unwrap_or(Mat::IDENTITY);
-        // Replacement heads keep their own size however the body is scaled.
-        let (hx, hy) = (head.a.hypot(head.b), head.c.hypot(head.d));
-        let head = head * scale(1.0 / hx.max(0.01), 1.0 / hy.max(0.01));
+        }
+        let head = head.unwrap_or(Mat::IDENTITY);
+        // Replacement heads and worn things keep their own size however the
+        // body is scaled.
+        let (hx, hy) = (head.a.hypot(head.b).max(0.01), head.c.hypot(head.d).max(0.01));
+        let unit = head * scale(1.0 / hx, 1.0 / hy);
 
         let body = |ops| Section::new(ops, &clip.images, xform);
-        let face = looped_frame(&facial, running as f32);
+        let face = facial.as_ref().and_then(|facial| facial.frames.get(looped_frame(facial, running as f32)));
+        // The built-in head ends after its last piece.
+        let head_end = ops.iter().rposition(|op| op.default_head).map_or(ops.len(), |i| i + 1);
+        let split = if face.is_some() { slot.unwrap_or(head_end) } else { head_end };
         let mut drawing = Vec::new();
-        for run in ops[..slot].chunk_by(|a, b| a.default_head == b.default_head) {
+        for run in ops[..split].chunk_by(|a, b| a.default_head == b.default_head) {
             drawing.push(body(run));
         }
-        if let Some(face) = facial.frames.get(face) {
-            drawing.push(Section::new(&face.ops, &facial.images, xform * head));
+        if let (Some(face), Some(facial)) = (face, &facial) {
+            drawing.push(Section::new(&face.ops, &facial.images, xform * unit));
         }
-        for run in ops[slot..].chunk_by(|a, b| a.default_head == b.default_head) {
-            if !run[0].default_head {
+        if let Some(wear) = &wear {
+            // The top of the head, in the units of its container.
+            let top = match face {
+                Some(face) => ops_bounds(&face.ops, scale(1.0 / hx, 1.0 / hy)),
+                None => {
+                    let built_in: Vec<_> = ops.iter().filter(|op| op.default_head).cloned().collect();
+                    ops_bounds(&built_in, head.inverse().unwrap_or(Mat::IDENTITY))
+                }
+            };
+            let top = top.map_or(0.0, |b| b.1);
+            let i = running % wear.frames.len().max(1);
+            if let Some(frame) = wear.frames.get(i) {
+                let lift = crate::character::wear_lift(wear, i, top);
+                for run in frame.ops.chunk_by(|a, b| a.wear_top == b.wear_top) {
+                    let at = if run[0].wear_top { xform * unit * lift } else { xform * unit };
+                    drawing.push(Section::new(run, &wear.images, at));
+                }
+            }
+        }
+        for run in ops[split..].chunk_by(|a, b| a.default_head == b.default_head) {
+            if face.is_none() || !run[0].default_head {
                 drawing.push(body(run));
             }
         }
@@ -802,10 +861,10 @@ impl StageRenderer {
             StageObject::Actor(actor) => {
                 let character = project.character(&actor.character_id)?;
                 let t = (local_t - actor.start).max(0.0);
-                let pose = zapper_core::evaluate_actor(actor, &self.catalog, character, t);
+                let catalog = self.catalog_for(character);
+                let pose = zapper_core::evaluate_actor(actor, &catalog, character, t);
                 let (x, y, w, h, rot, flip) = actor.transform_at(t, scene.duration);
                 let (art, ground) = if character.kind == CharacterKind::Prebuilt {
-                    let catalog = self.catalog.clone();
                     let pb = catalog.prebuilt(character.prebuilt_id.as_deref()?)?;
                     let file = prebuilt_action_file(&catalog, &pb.id, &pose.action_id)?;
                     let path = self
@@ -814,7 +873,7 @@ impl StageRenderer {
                     let clip = self.load_clip(&path)?;
                     (art_bounds(&clip)?, prebuilt_ground(&clip))
                 } else {
-                    let cached = self.character_assets(character, &pose, false, None);
+                    let cached = self.character_assets(character, &pose, Extras::default());
                     (character_bounds(&cached.assets, &Pose::default())?, cached.ground)
                 };
                 let ground = match actor.anchor {
@@ -901,31 +960,32 @@ impl StageRenderer {
         &mut self,
         character: &Character,
         pose: &zapper_core::ActorPose,
-        look_at_camera: bool,
-        held: Option<&str>,
+        extras: Extras,
     ) -> CachedCharacter {
         let shape = Some(character.bodyshape.as_str());
+        let catalog = self.catalog_for(character);
         let doing = Performance {
             action: &pose.action_id,
             faces: resolve_face_states(
-                &self.catalog,
+                &catalog,
                 shape,
                 &pose.action_id,
                 pose.facial_id.as_deref(),
             ),
-            look_at_camera,
+            look_at_camera: extras.look_at_camera,
             speaking: pose.speaking,
-            held,
+            held: extras.held,
+            worn: extras.worn,
         };
         // Everything that decides which files are used and how they are placed.
         // Colours are applied while drawing.
-        let design = format!("{}{:?}{:?}", character.bodyshape, character.parts, character.figure);
+        let design = format!("{}{}{:?}{:?}", catalog.id, character.bodyshape, character.parts, character.figure);
         let key = format!("{design}{doing:?}");
         if let Some(c) = self.characters.get(&key) {
             return c.clone();
         }
         let load = |doing: &Performance| {
-            load_character_assets(&self.store, &self.catalog, &self.clips, character, doing)
+            load_character_assets(&self.store, &catalog, &self.clips, character, doing)
         };
         let assets = Arc::new(load(&doing));
         // The feet of the first pose, so a change of action does not move the
@@ -933,7 +993,7 @@ impl StageRenderer {
         let ground = match self.grounds.get(&design) {
             Some(ground) => *ground,
             None => {
-                let shape = self.catalog.bodyshape(&character.bodyshape);
+                let shape = catalog.bodyshape(&character.bodyshape);
                 let action = shape.map_or("stand", |s| s.default_action.as_str());
                 let ground = character_ground(&load(&Performance { action, ..Default::default() }));
                 self.grounds.insert(design, ground);
@@ -970,15 +1030,16 @@ impl StageRenderer {
     }
 
     fn prop_clip(&mut self, asset_id: &str) -> Option<Arc<Clip>> {
-        let entry = self
-            .catalog
-            .props
-            .iter()
-            .find(|e| e.id == asset_id || e.file == asset_id);
+        let home = self.catalog.clone();
+        self.prop_clip_in(&home, asset_id)
+    }
+
+    /// A prop named the way a theme names it: its own file name, or
+    /// `theme.file` for another theme's.
+    fn prop_clip_in(&mut self, catalog: &ThemeCatalog, asset_id: &str) -> Option<Arc<Clip>> {
+        let entry = catalog.props.iter().find(|e| e.id == asset_id || e.file == asset_id);
         let file = entry.map(|e| e.file.as_str()).unwrap_or(asset_id);
-        let path = self
-            .store
-            .resolve_theme_asset(&self.catalog.id, AssetKind::Prop, file)?;
+        let path = self.store.resolve_theme_asset(&catalog.id, AssetKind::Prop, file)?;
         self.load_clip(&path)
     }
 
@@ -1359,7 +1420,26 @@ fn auto_bubble(
         layer: 1000,
         hidden: false,
         locked: false,
+        enter: None,
+        exit: None,
     }
+}
+
+/// Draw something whole, or on a layer of its own the part of it an enter or
+/// exit effect shows.
+/// `zoom` is how many pixels a point of the video is drawn as.
+fn in_part(canvas: &mut Pixmap, effect: Option<(Transition, f32, f32)>, draw: impl FnOnce(&mut Pixmap)) {
+    let Some((transition, seen, zoom)) = effect else {
+        draw(canvas);
+        return;
+    };
+    if seen <= 0.0 {
+        return;
+    }
+    let Some(mut layer) = Pixmap::new(canvas.width(), canvas.height()) else { return };
+    draw(&mut layer);
+    crate::transitions::apply(&mut layer, &transition, seen, zoom);
+    canvas.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 }
 
 fn triangle(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Option<tiny_skia::Path> {
@@ -1471,6 +1551,20 @@ fn actor_place(actor: &zapper_core::Actor, ground: f32, local_t: f32, scene_dura
         * scale(width, height)
         * translate(0.0, -ground)
         * scale(if flip { -1.0 } else { 1.0 }, 1.0)
+}
+
+/// What an actor adds to their character's own design.
+#[derive(Clone, Copy, Default)]
+struct Extras<'a> {
+    look_at_camera: bool,
+    held: Option<&'a str>,
+    worn: Option<&'a str>,
+}
+
+impl<'a> Extras<'a> {
+    fn of(actor: &'a zapper_core::Actor) -> Self {
+        Self { look_at_camera: actor.look_at_camera, held: actor.held.as_deref(), worn: actor.worn.as_deref() }
+    }
 }
 
 /// The parts of a character in a scene. See [`StageRenderer::anatomy`].

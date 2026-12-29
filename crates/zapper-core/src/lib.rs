@@ -1673,6 +1673,11 @@ pub struct Bubble {
     pub text_color: String,
     pub outline: String,
     pub font_size: f32,
+    /// Where the font is from and its name. Empty for the built-in one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub font: String,
+    #[serde(default = "default_true")]
+    pub bold: bool,
     pub start: f32,
     pub duration: f32,
     #[serde(default)]
@@ -1707,6 +1712,8 @@ impl Default for Bubble {
             text_color: "#20242B".into(),
             outline: "#20242B".into(),
             font_size: 18.0,
+            font: String::new(),
+            bold: true,
             start: 0.0,
             duration: 3.0,
             tail_x: 0.0,

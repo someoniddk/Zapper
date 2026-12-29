@@ -29,15 +29,8 @@ use crate::character::{
 use crate::layers::{draw_sections, visible_ops, Section};
 use crate::draw::{draw_clip, draw_ops, ops_bounds, to_transform, Palette};
 use crate::effects::{self, Moment};
+use crate::fonts;
 use crate::library::{load_character_assets, resolve_face_states, Performance};
-
-/// Font used by GoAnimate's speech bubbles. Embedded so exported projects and
-/// standalone builds never depend on system fonts being present.
-pub const BUBBLE_FONT: &[u8] = include_bytes!("../../../assets/fonts/DroidSans-Bold.ttf");
-
-fn load_bubble_font() -> FontArc {
-    FontArc::try_from_slice(BUBBLE_FONT).expect("embedded bubble font is valid")
-}
 
 fn translate(x: f32, y: f32) -> Mat {
     Mat {
@@ -230,7 +223,6 @@ pub struct StageRenderer {
     /// assets (their bounds are centred near the origin) but large for props
     /// like `lamp_floor` and `msp_road01`.
     prop_centers: HashMap<String, (f32, f32)>,
-    font: FontArc,
 }
 
 impl StageRenderer {
@@ -249,7 +241,6 @@ impl StageRenderer {
             idle: 0.0,
             prebuilt: HashMap::new(),
             prop_centers: HashMap::new(),
-            font: load_bubble_font(),
         }
     }
 
@@ -1364,7 +1355,9 @@ impl StageRenderer {
         }
         let font_size = bubble.font_size.max(8.0);
         let max_w = (w - 18.0).max(24.0);
-        let lines = wrap_text(&self.font, &bubble.text, font_size, max_w);
+        let font = fonts::find_or_plain(&self.store, &bubble.font, bubble.bold);
+        let size = fonts::fitted(&font, font_size);
+        let lines = wrap_text(&font, &bubble.text, size, max_w);
         let line_h = font_size * 1.18;
         let total_h = line_h * lines.len() as f32;
         let pad_top = if bubble.kind == BubbleKind::Sign {
@@ -1373,11 +1366,11 @@ impl StageRenderer {
             (h - total_h) * 0.5
         };
         for (i, line) in lines.iter().enumerate() {
-            let local_y = pad_top + i as f32 * line_h;
-            let line_w = measure_text(&self.font, line, font_size);
+            let local_y = pad_top + i as f32 * line_h + (font_size - size) * 0.5;
+            let line_w = measure_text(&font, line, size);
             let local_x = (w - line_w) * 0.5;
             draw_text_at(
-                canvas, &self.font, line, font_size, text_color, m, local_x, local_y,
+                canvas, &font, line, size, text_color, m, local_x, local_y,
             );
         }
     }
@@ -1413,6 +1406,8 @@ fn auto_bubble(
         text_color: "#20242B".into(),
         outline: "#20242B".into(),
         font_size,
+        font: String::new(),
+        bold: true,
         start: 0.0,
         duration: 0.0,
         tail_x: 0.0,

@@ -332,6 +332,22 @@ fn timeline_bars_can_be_dragged() {
 }
 
 #[test]
+fn a_bubble_can_have_another_font() {
+    use zapper_assets::fonts::{families, Home};
+    let Some(mut e) = Editor::new() else { return };
+    e.app.add_bubble(BubbleKind::Speech);
+    let mut ids = vec!["classic:No such font".to_string()];
+    ids.extend(families(&e.app.store, Home::Classic).iter().map(|f| Home::Classic.id(&f.name)));
+    for id in ids.iter().take(8) {
+        e.app.scene_mut().bubbles[0].font = id.clone();
+        e.app.mark_dirty();
+        (0..2).for_each(|_| e.step(vec![]));
+        // Showing it is not changing it.
+        assert_eq!(e.app.scene().bubbles[0].font, *id);
+    }
+}
+
+#[test]
 fn showing_an_object_does_not_change_it() {
     let Some(mut e) = Editor::new() else { return };
     // Imported movies go beyond what the sliders offer.

@@ -3,6 +3,7 @@
 use zapper_core::{Bubble, BubbleKind, Camera, CameraKey};
 
 use super::super::{legacy_color, num_at, nums};
+use crate::fonts::Home;
 use crate::xml::XmlNode;
 
 const SCREEN_WIDTH: f32 = 550.0;
@@ -126,6 +127,10 @@ pub fn bubble_from_asset(
         .and_then(|t| t.attr("size"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(18.0);
+    // The original showed Arial with a font of the computer; bubbles have their
+    // own stand-in for it.
+    let family = text_node.and_then(|t| t.attr("font")).map(str::trim).filter(|f| !matches!(*f, "" | "Arial"));
+    let bold = text_node.is_some_and(|t| t.attr_bool("bold"));
     let text = text_node.map(|t| t.text.trim()).unwrap_or("").to_string();
 
     let tailx = body.and_then(|b| b.attr("tailx")).and_then(|s| s.parse::<f32>().ok());
@@ -148,6 +153,8 @@ pub fn bubble_from_asset(
         text_color,
         outline,
         font_size,
+        font: family.map(|f| Home::Classic.id(f)).unwrap_or_default(),
+        bold: bold || family.is_none(),
         start: 0.0,
         duration,
         tail_x,

@@ -7,6 +7,7 @@
 pub mod character;
 pub mod draw;
 pub mod effects;
+pub mod fonts;
 pub mod layers;
 pub mod library;
 pub mod stage;

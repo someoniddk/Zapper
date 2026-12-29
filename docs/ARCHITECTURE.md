@@ -14,7 +14,8 @@ SWF files are only ever read as data. Nothing runs ActionScript.
 
 Programs needed at run time: `ffmpeg`, `ffplay`, `espeak-ng`, and `curl` for the
 original voices. Recording a voice
-also needs `pw-record`, `parecord` or `arecord`.
+also needs `pw-record`, `parecord` or `arecord` on Linux; on Windows `ffmpeg` records, from the
+first microphone or the one with `ZAPPER_MIC` in its name.
 
 ## Where the editor's parts are
 
@@ -50,8 +51,8 @@ keys or sign-ins that belong to somebody else, such as the ones found in other
 programs. iSpeech's demo key is of no use: it adds an announcement to every line.
 
 Cepstral's demo page answers with links to sounds that do not exist, so its voices come
-from its own program: `swift`, in `/opt/swift/bin` or on the `PATH` with a `voices`
-folder next to its `bin`.
+from its own program: `swift`, in `SWIFT_HOME`, `/opt/swift` (`Cepstral` in the program
+folder on Windows) or on the `PATH`, with a `voices` folder there or next to its `bin`.
 
 Not used: VoiceForge (its terms give paid users downloads, but there is no interface for
 other programs), and the ways into TikTok and Streamlabs that need somebody else's
@@ -59,6 +60,15 @@ account or a faked sender.
 
 These pages can change or close at any time. To see which voices still work:
 `cargo run -p zapper-audio --example voices -- readloud`.
+
+## Fonts
+
+`zapper-assets/src/fonts.rs` finds fonts in three places: `go/font` in Wrapper: Offline
+(`ZAPPER_FONTS` can name another folder), the computer's own font folders, and `fonts` in
+Zapper's data folder, where files the user opens are copied. A classic font is an SWF file and
+is rebuilt as TrueType data when it is needed, so everything else only sees normal font files.
+A bubble keeps where its font is from and its name, such as `classic:Lato`. If that font is
+missing, the built-in Droid Sans Bold is drawn instead.
 
 ## Where files live
 
@@ -101,3 +111,6 @@ the comment above it in `app_tests.rs` for how to run it safely.
 
 `assets/linux/install.sh` adds Zapper to the application menu. Wayland desktops
 only show a window's own icon after that.
+
+On Windows `assets/windows/install.bat` adds it to the Start menu, with `zapper.ico`, which
+is made from `assets/brand/zapper-icon.png`. `Zapper.bat` sets `HOME` for Zapper and starts it.

@@ -83,10 +83,27 @@ pub fn has_voice(voice: &OnlineVoice) -> bool {
 /// Cepstral's `swift` and its voices. The programming language of that name has
 /// a program called the same, but no voices next to it.
 fn swift() -> Option<(PathBuf, PathBuf)> {
+    let mut homes: Vec<PathBuf> = std::env::var_os("SWIFT_HOME").map(PathBuf::from).into_iter().collect();
+    if cfg!(windows) {
+        // Cepstral's 32-bit programs end up in the second one.
+        let programs = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"];
+        homes.extend(programs.iter().filter_map(std::env::var_os).map(|p| PathBuf::from(p).join("Cepstral")));
+    } else {
+        homes.push("/opt/swift".into());
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs = std::iter::once(PathBuf::from("/opt/swift/bin")).chain(std::env::split_paths(&path));
-    dirs.map(|bin| (bin.join("swift"), bin.parent().unwrap_or(&bin).join("voices")))
-        .find(|(program, voices)| program.is_file() && voices.is_dir())
+    let dirs = homes.into_iter().flat_map(|home| [home.join("bin"), home]);
+    find_swift(dirs.chain(std::env::split_paths(&path)))
+}
+
+/// The first folder with `swift` in it, and voices there or one folder up.
+fn find_swift(dirs: impl Iterator<Item = PathBuf>) -> Option<(PathBuf, PathBuf)> {
+    let name = format!("swift{}", std::env::consts::EXE_SUFFIX);
+    dirs.filter(|dir| dir.join(&name).is_file()).find_map(|dir| {
+        let mut homes = dir.ancestors().take(2);
+        let voices = homes.find_map(|home| Some(home.join("voices")).filter(|v| v.is_dir()))?;
+        Some((dir.join(&name), voices))
+    })
 }
 
 /// Whether the parts of an account look right. They end up in requests, so
@@ -306,12 +323,16 @@ fn with_account(voice: &OnlineVoice, text: &str, to: &Path, key: &str) -> (Comma
 fn say_here(voice: &OnlineVoice, text: &str, to: &Path) -> Result<()> {
     let (program, _) = swift().context("Cepstral is not installed")?;
     let words = to.with_extension("txt");
+    let sound = to.with_extension("wav");
     std::fs::write(&words, text)?;
-    let out = Command::new(program).args(["-n", voice.arg, "-o"]).arg(to).arg("-f").arg(&words).stdin(Stdio::null()).output();
+    let out = Command::new(program).args(["-n", voice.arg, "-o"]).arg(&sound).arg("-f").arg(&words).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&words);
     let out = out.context("running Cepstral's swift")?;
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(())
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&sound);
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    std::fs::rename(&sound, to).context("Cepstral's swift wrote no sound")
 }
 
 /// The sum Vocalware checks a request with (RFC 1321).
@@ -423,6 +444,24 @@ fn fetch_nextup(voice: &OnlineVoice, text: &str, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swift_is_only_found_with_its_voices() {
+        let root = std::env::temp_dir().join(format!("zapper-swift-{}", std::process::id()));
+        let name = format!("swift{}", std::env::consts::EXE_SUFFIX);
+        for dir in ["language/bin", "in-bin/bin", "in-bin/voices/David", "flat/voices"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for dir in ["language/bin", "in-bin/bin", "flat"] {
+            std::fs::write(root.join(dir).join(&name), "").unwrap();
+        }
+        let find = |dirs: &[&str]| find_swift(dirs.iter().map(|d| root.join(d)));
+        let expected = |dir: &str, voices: &str| Some((root.join(dir).join(&name), root.join(voices)));
+        assert_eq!(find(&["nowhere", "language/bin"]), None);
+        assert_eq!(find(&["language/bin", "in-bin/bin"]), expected("in-bin/bin", "in-bin/voices"));
+        assert_eq!(find(&["flat"]), expected("flat", "flat/voices"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn addresses_in_answers_are_checked() {

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
@@ -16,6 +16,7 @@ use zapper_core::{new_id, SoundClip, SpeechCue};
 use crate::app::{Selection, ZapperApp};
 use crate::browser::FileBrowser;
 use crate::icons::{self, Icon};
+use crate::mic;
 use crate::theme::{self, slider, DANGER, MUTED};
 
 const LANGUAGES: &[(&str, &str)] = &[
@@ -138,7 +139,7 @@ fn measure(cue: &SpeechCue) -> Spoken {
 }
 
 struct Recording {
-    child: Child,
+    recorder: mic::Recorder,
     path: PathBuf,
     since: Instant,
 }
@@ -244,48 +245,19 @@ impl VoiceUi {
             .map(|n| dir.join(format!("Recording {n}.wav")))
             .find(|p| !p.exists())
             .expect("an unused file name exists");
-        // Whichever recorder the system has.
-        let tools: [(&str, &[&str]); 3] = [
-            ("pw-record", &["--rate", "44100", "--channels", "1"]),
-            ("parecord", &["--file-format=wav", "--rate=44100", "--channels=1"]),
-            ("arecord", &["-q", "-f", "S16_LE", "-r", "44100", "-c", "1"]),
-        ];
-        for (tool, args) in tools {
-            let started = Command::new(tool)
-                .args(args)
-                .arg(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            if let Ok(child) = started {
-                self.recording = Some(Recording {
-                    child,
-                    path,
-                    since: Instant::now(),
-                });
-                return Ok(());
-            }
-        }
-        Err("No recorder found. Install pipewire-utils or alsa-utils.".into())
+        let recorder = mic::start(&path)?;
+        self.recording = Some(Recording {
+            recorder,
+            path,
+            since: Instant::now(),
+        });
+        Ok(())
     }
 
     /// Stop the microphone and return the file.
     pub fn stop_recording(&mut self) -> Option<PathBuf> {
-        let mut r = self.recording.take()?;
-        // An interrupt lets the recorder finish the file properly.
-        let _ = Command::new("kill")
-            .args(["-INT", &r.child.id().to_string()])
-            .status();
-        let asked = Instant::now();
-        while asked.elapsed().as_millis() < 1500 {
-            if matches!(r.child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let _ = r.child.kill();
-        let _ = r.child.wait();
+        let r = self.recording.take()?;
+        r.recorder.stop();
         self.files.remove("voices");
         // A recorder without a microphone leaves only an empty file.
         if std::fs::metadata(&r.path).map_or(0, |m| m.len()) < 1000 {
@@ -507,6 +479,9 @@ impl ZapperApp {
             if let Some(r) = &self.voice.recording {
                 let time = r.since.elapsed().as_secs_f32();
                 ui.label(RichText::new(format!("● Recording  {time:.1} s")).color(DANGER).size(15.0));
+                if let Some(name) = &r.recorder.name {
+                    theme::muted(ui, name.as_str());
+                }
                 if ui.add(theme::accent_button("STOP RECORDING")).clicked() {
                     if let Some(path) = self.voice.stop_recording() {
                         self.add_recorded_line(id, &path);
@@ -1012,6 +987,7 @@ fn offline_choice(ui: &mut egui::Ui, cue: &mut SpeechCue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn every_voice_on_offer_exists() {
@@ -1153,12 +1129,16 @@ impl ZapperApp {
             ui.label(RichText::new("Cepstral").strong());
             let installed = ONLINE_VOICES.iter().filter(|v| v.service == Service::Cepstral && online::has_voice(v)).count();
             theme::muted(ui, if installed > 0 { format!("{installed} voices installed") } else { "not installed".into() });
-            ui.hyperlink_to("Website", "https://www.cepstral.com/en/personal/linux");
+            ui.hyperlink_to("Website", if cfg!(windows) {
+                "https://www.cepstral.com/en/personal/windows"
+            } else {
+                "https://www.cepstral.com/en/personal/linux"
+            });
         });
         theme::muted(
             ui,
-            "Its website no longer gives out sounds, so Zapper uses Cepstral's own program for Linux, \
-             also offline. Voices installed in /opt/swift show up by themselves. Sharing videos with them \
+            "Its website no longer gives out sounds, so Zapper uses Cepstral's own program, \
+             also offline. Voices installed in the usual folder show up by themselves. Sharing videos with them \
              needs Cepstral's licence for that.",
         );
         ui.add_space(4.0);

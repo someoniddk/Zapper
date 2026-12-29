@@ -1151,7 +1151,10 @@ impl ZapperApp {
     }
 
     fn bubble_fields(&mut self, ui: &mut egui::Ui, id: &str) {
+        // Out of the way while the bubble is being changed.
+        let (mut fonts, store) = (std::mem::take(&mut self.fonts), self.store.clone());
         let Some(b) = self.scene_mut().bubbles.iter_mut().find(|b| b.id == id) else {
+            self.fonts = fonts;
             return;
         };
         let mut changed = ui
@@ -1174,6 +1177,9 @@ impl ZapperApp {
                         }
                     }
                 });
+            ui.end_row();
+            ui.label("Font");
+            changed |= fonts.field(ui, &store, b);
             ui.end_row();
             changed |= number(ui, "Text size", &mut b.font_size, 0.5, 6.0..=96.0, "");
             for (name, color, plain) in [
@@ -1199,6 +1205,7 @@ impl ZapperApp {
             changed |= number(ui, "Length", &mut b.duration, 0.05, FRAME..=600.0, " s");
         });
         changed |= ui.checkbox(&mut b.hidden, "Hidden").changed();
+        self.fonts = fonts;
         if changed {
             self.mark_dirty();
         }

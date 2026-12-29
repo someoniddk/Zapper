@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod decrypt;
+pub mod fonts;
 pub mod import;
 pub mod store;
 pub mod swf_import;

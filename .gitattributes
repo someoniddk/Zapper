@@ -1,0 +1,2 @@
+# Windows misreads batch files with Unix line ends.
+*.bat text eol=crlf

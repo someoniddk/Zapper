@@ -17,6 +17,7 @@ use zapper_render::StageRenderer;
 
 use crate::creator::CreatorState;
 use crate::edit::{self, Copied, NEW_SCENE};
+use crate::fonts::FontUi;
 use crate::history::History;
 use crate::library::CharacterLibrary;
 use crate::movie_import::{ImportUi, Imported};
@@ -171,6 +172,7 @@ pub struct ZapperApp {
     pub(crate) waves: Waves,
     pub(crate) voice: VoiceUi,
     pub(crate) audition: Audition,
+    pub(crate) fonts: FontUi,
 
     pub(crate) logo: TextureHandle,
     pub(crate) library: CharacterLibrary,
@@ -290,6 +292,7 @@ impl ZapperApp {
             waves: Waves::new(ctx),
             voice: VoiceUi::default(),
             audition: Audition::default(),
+            fonts: FontUi::default(),
             logo: theme::logo(ctx),
             library: CharacterLibrary::load(),
             forget: None,
@@ -1499,6 +1502,7 @@ impl ZapperApp {
         }
         self.modals(ctx);
         self.voice_windows(ctx);
+        self.font_windows(ctx);
         self.record_history(ctx);
     }
 }
